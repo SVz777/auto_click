@@ -1,0 +1,1700 @@
+// ==UserScript==
+// @name         自动点击器
+// @namespace    http://tampermonkey.net/
+// @version      v0.1.0
+// @description  自动点击器
+// @author       SVz777
+// @match        *://*/*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_registerMenuCommand
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  // =====================================================================
+  // 第一区：常量定义（顶层 const/let，无函数体）
+  // =====================================================================
+
+  // ---------- 基础标识 ----------
+  const isTop = window.top === window.self;
+
+  // ---------- 多 tab 隔离：每个 tab 一个 sessionId ----------
+  const SESSION_ID = sessionStorage.getItem("ac_session_id") || (() => {
+    const sid = "tab_" + Date.now() + "_" + Math.floor(Math.random() * 1e9);
+    sessionStorage.setItem("ac_session_id", sid);
+    return sid;
+  })();
+  const sk = (key) => key + "__" + SESSION_ID;
+
+  // ---------- host 隔离：预设按 hostname[:非默认 port] 区分 ----------
+  // 80/443 省略，其他端口保留（例：example.com、localhost:3000）
+  // 仅 Storage 模块的预设相关 key 使用，不影响 tab 隔离的运行状态
+  const HOST_KEY = (() => {
+    try {
+      const h = location.hostname || "unknown";
+      const p = location.port || "";
+      const isDefault = (p === "80" || p === "443" || p === "");
+      return isDefault ? h : `${h}:${p}`;
+    } catch (e) {
+      return "unknown";
+    }
+  })();
+  const hk = (key) => key + "__" + HOST_KEY;
+
+  // ---------- 常量：GM 存储键 ----------
+  const Keys = {
+    REC:          "ac_recording",
+    BUBBLE_HID:   "ac_bubble_hidden",
+    BUBBLE_POS:   "ac_bubble_pos",
+    PANEL_POS:    "ac_pos",
+    PANEL_COLL:   "ac_panel_collapsed",
+    PANEL_HID:    "ac_panel_hidden",
+    REC_SIZE:     "ac_record_size",
+    PRESETS:      "presets",
+    CURRENT_PST:  "currentPreset",
+    USE_SEQ:      "useSequence",
+    SEQ_STR:      "clickSequence",
+    ENABLED:      "clickEnabled",
+    X:            "clickX",
+    Y:            "clickY",
+    INTERVAL:     "clickInterval",
+  };
+
+  // ---------- 常量：DOM id ----------
+  const Ids = {
+    PANEL:  "ac-panel",
+    BUBBLE: "ac-bubble",
+    HANDLE: "ac-handle",
+    CLOSE:  "ac-close",
+    MASK:   "ac-mask",
+    POPUP:  "ac-popup",
+  };
+
+  // ---------- 常量：默认值 ----------
+  const Defaults = {
+    x: 500, y: 300, interval: 1000,
+    sequence:    "click 500,300\nwait 500\nclick 600,400",
+    useSequence: false, enabled: false,
+    presets: [], currentPreset: "", collapsed: false, hidden: false,
+  };
+
+  // ---------- 全局运行态（跨模块共享） ----------
+  const state = {
+    rec: {
+      active:    GM_getValue(sk(Keys.REC), false),
+      actions:   [],
+      startTime: 0,
+    },
+    run: {
+      active:  false,
+      timerId: null,
+      stopper: null,           // 替代原 seqStopper
+    },
+    ui: {
+      panelShown:   false,
+      bubbleHidden: false,
+      popupWin:     null,      // 替代原 window._popupWin
+    },
+    iframeRecordHandler: null, // 录制时绑定的 iframe click 监听器引用
+    recordViewportSize:   null, // 录制时的视口尺寸（Storage 用于跨设备缩放）
+  };
+
+  // ---------- 事件总线 ----------
+  // 同步事件 emit/on；异步跨域消息由 Bridge.installMessageBridge 接管
+  const bus = {
+    _listeners: new Map(),
+    on(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    },
+    off(type, fn) { this._listeners.get(type)?.delete(fn); },
+    emit(type, data) {
+      this._listeners.get(type)?.forEach((fn) => {
+        try { fn(data); } catch (e) { console.error("[bus]", type, e); }
+      });
+    },
+    installMessageBridge() { /* Bridge.install() 覆写本方法 */ },
+  };
+
+  // ---------- 软调用入口（UI mount 时填充，Storage 等模块使用） ----------
+  window.__acBus = {
+    updateUIStatus:  null,
+    toggleSeqUI:     null,
+    saveUI:          null,
+    loadPresetList:  null,
+    showResizeChoice: null,   // UI 提供的三按钮弹层：resolve 'newWindow' | 'scale' | 'loadAsIs'
+  };
+
+  // =====================================================================
+  // 第二区：函数定义（按职责分块）
+  // =====================================================================
+
+  // ---------- 工具：递归穿透 iframe 取顶层元素 ----------
+  // 仅顶层使用同源穿透；跨域走 postMessage（Clicker 调用）
+  function getElementFromPointRecursive(
+    x,
+    y,
+    doc = document,
+    offsetX = 0,
+    offsetY = 0,
+  ) {
+    const el = doc.elementFromPoint(x, y);
+    if (!el) return null;
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      try {
+        const iframeDoc = el.contentDocument;
+        if (iframeDoc) {
+          const rect = el.getBoundingClientRect();
+          const iframeX = x - rect.left;
+          const iframeY = y - rect.top;
+          if (
+            iframeX >= 0 &&
+            iframeY >= 0 &&
+            iframeX <= rect.width &&
+            iframeY <= rect.height
+          ) {
+            const inner = getElementFromPointRecursive(
+              iframeX,
+              iframeY,
+              iframeDoc,
+              offsetX + rect.left,
+              offsetY + rect.top,
+            );
+            if (inner) return inner;
+          }
+        }
+      } catch (e) {
+        /* 跨域忽略，稍后通过 postMessage 处理 */
+      }
+    }
+    return { element: el, offsetX, offsetY };
+  }
+
+  // ============================================================
+  // ----- Clicker：点击穿透 + 序列执行 -----
+  // ============================================================
+  const Clicker = (() => {
+    // ---------- 跨域点击：postMessage 派发到目标 iframe ----------
+    function executeClickViaPostMessage(x, y, targetWindow) {
+      if (!targetWindow) {
+        // 未指定目标窗：自动找坐标下的 iframe
+        const el = document.elementFromPoint(x, y);
+        if (el && el.tagName === "IFRAME") {
+          targetWindow = el.contentWindow;
+          const rect = el.getBoundingClientRect();
+          x -= rect.left;
+          y -= rect.top;
+        } else {
+          // 没有 iframe → 尝试同源穿透
+          const result = getElementFromPointRecursive(x, y);
+          if (result) {
+            return directClick(result.element, x - result.offsetX, y - result.offsetY);
+          }
+          console.warn("[点击] 无法找到目标元素");
+          return false;
+        }
+      }
+      if (!targetWindow) {
+        console.warn("[点击] 未找到 iframe");
+        return false;
+      }
+      targetWindow.postMessage({ type: "executeClick", x, y }, "*");
+      console.log(`[点击] 已向 iframe 发送点击指令 (${x}, ${y})`);
+      return true;
+    }
+
+    // ---------- 同源/本帧：直接合成 MouseEvent ----------
+    function directClick(element, cx, cy) {
+      if (!element) return false;
+      console.log(`[点击] 直接点击元素 ${element.tagName} 坐标(${cx},${cy})`);
+      const opts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy };
+      element.dispatchEvent(new MouseEvent("mousedown", opts));
+      element.dispatchEvent(new MouseEvent("mouseup", opts));
+      element.dispatchEvent(new MouseEvent("click", opts));
+      try { element.click(); } catch (e) {}
+      return true;
+    }
+
+    // 包装原 directClick，对外暴露唯一入口（Recorder / UI 都调这里）
+    function _dispatchClick(element, cx, cy) {
+      return directClick(element, cx, cy);
+    }
+
+    // ---------- 顶层点击入口：穿透 → 跨域 → 兜底 ----------
+    function clickAtTopCoords(x, y) {
+      // 1. 先尝试同源穿透
+      const result = getElementFromPointRecursive(x, y);
+      if (result && result.element) {
+        // 命中跨域 iframe（穿透失败被回退到 iframe 元素本身）
+        if (result.element.tagName === "IFRAME" || result.element.tagName === "FRAME") {
+          const rect = result.element.getBoundingClientRect();
+          return executeClickViaPostMessage(
+            x - rect.left,
+            y - rect.top,
+            result.element.contentWindow,
+          );
+        }
+        // 同源元素，直接点击
+        return directClick(result.element, x - result.offsetX, y - result.offsetY);
+      }
+      // 2. 兜底：检查当前文档顶层 iframe
+      const topEl = document.elementFromPoint(x, y);
+      if (topEl && topEl.tagName === "IFRAME") {
+        const rect = topEl.getBoundingClientRect();
+        return executeClickViaPostMessage(x - rect.left, y - rect.top, topEl.contentWindow);
+      }
+      console.warn("[点击] 未找到任何可点击元素");
+      return false;
+    }
+
+    // ---------- 序列解析 ----------
+    function parseSequence(seqStr) {
+      return seqStr
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l)
+        .map((line) => {
+          const parts = line.split(/\s+/);
+          return { cmd: parts[0].toLowerCase(), arg: parts.slice(1).join(" ") };
+        });
+    }
+
+    // ---------- 序列执行 ----------
+    // 替换原裸变量 isRunning/timerId/seqStopper → state.run.{active,timerId,stopper}
+    function executeSequence(seqStr, loop = false) {
+      const actions = parseSequence(seqStr);
+      if (!actions.length) return null;
+
+      // 上一次未停干净则先收尾
+      if (state.run.stopper) state.run.stopper();
+
+      state.run.active = true;
+      let idx = 0;
+      let cancelled = false;
+
+      function step() {
+        if (cancelled || idx >= actions.length) {
+          if (loop && !cancelled) { idx = 0; state.run.timerId = setTimeout(step, 100); }
+          else { state.run.active = false; }
+          return;
+        }
+        const act = actions[idx];
+        let delay = 300;
+        try {
+          if (act.cmd === "wait") {
+            delay = parseInt(act.arg) || 100;
+          } else if (act.cmd === "click") {
+            const coords = act.arg.split(",").map(Number);
+            if (coords.length === 2 && !isNaN(coords[0]) && !isNaN(coords[1])) {
+              clickAtTopCoords(coords[0], coords[1]);
+            } else {
+              console.warn("无效坐标:", act.arg);
+            }
+            delay = 200;
+          } else {
+            console.warn("未知命令:", act.cmd);
+          }
+        } catch (e) {
+          console.error(e);
+          delay = 500;
+        }
+        idx++;
+        state.run.timerId = setTimeout(step, delay);
+      }
+      state.run.timerId = setTimeout(step, 100);
+
+      // 返回 stopper：调用即停
+      return (state.run.stopper = () => {
+        cancelled = true;
+        if (state.run.timerId) clearTimeout(state.run.timerId);
+        state.run.timerId = null;
+        state.run.active = false;
+      });
+    }
+
+    function stopSequence() {
+      if (state.run.stopper) state.run.stopper();
+      state.run.stopper = null;
+      state.run.active = false;
+    }
+
+    // 暴露给其他模块
+    return { clickAtTopCoords, directClick: _dispatchClick, executeSequence, stopSequence };
+  })();
+
+  // ============================================================
+  // ----- Recorder：录制 / 跨域 iframe 录制 / 生成序列 -----
+  // ============================================================
+  // 依赖：state.rec / state.iframeRecordHandler / M1.directClick
+  // 不依赖：UI（DOM 操作通过 Ids 常量取元素，UI 模块未挂载时直接 return）
+  const Recorder = (() => {
+    // ---------- 顶层 click 处理器（同源点击） ----------
+    function _topClickHandler(e) {
+      if (!state.rec.active) return;
+      if (e.target.closest && e.target.closest("#" + Ids.PANEL)) return;
+
+      const x = e.clientX, y = e.clientY;
+      const now = Date.now();
+      const prev = state.rec.actions.length
+        ? state.rec.actions[state.rec.actions.length - 1].timestamp
+        : state.rec.startTime;
+      state.rec.actions.push({
+        type: "click",
+        x: Math.round(x),
+        y: Math.round(y),
+        timestamp: now,
+        delta: now - prev,
+      });
+
+      // 视觉反馈：300ms 后仅在未被覆盖时回写原始 boxShadow
+      const el = e.target;
+      const prevShadow = el.dataset.acPrevShadow || "";
+      el.dataset.acPrevShadow = prevShadow;
+      el.style.boxShadow = "0 0 0 3px #ff0";
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          if (el.style.boxShadow === "0 0 0 3px #ff0") el.style.boxShadow = prevShadow;
+        }, 300);
+      });
+      console.log(`[录制] 点击 (${x},${y}) 间隔 ${now - prev}ms`);
+    }
+
+    // ---------- iframe 内 click 处理器 ----------
+    // 同源/部分跨域浏览器允许读 frameElement.getBoundingClientRect() 算绝对坐标；
+    // 极端跨域时降级：上报 iframe 视口坐标 + isRelative=true，顶层在 handleRecordFromIframe 反查修正
+    function _iframeClickHandler(e) {
+      if (!state.rec.active) return;
+      if (e.target.closest && e.target.closest("#" + Ids.PANEL)) return;
+
+      let isRelative = false;
+      let offsetLeft = 0, offsetTop = 0;
+      try {
+        const frameEl = window.frameElement;
+        if (frameEl && frameEl.getBoundingClientRect) {
+          const rect = frameEl.getBoundingClientRect();
+          offsetLeft = rect.left;
+          offsetTop = rect.top;
+          // 极端跨域下 rect 可能是 (0,0)；无法区分"iframe 紧贴左上角"vs"被拒"，
+          // 按当前值用，顶层 isRelative=true 时会再修正
+        } else {
+          isRelative = true;
+        }
+      } catch (err) {
+        isRelative = true;
+      }
+
+      const absX = Math.round(offsetLeft + e.clientX);
+      const absY = Math.round(offsetTop + e.clientY);
+
+      try {
+        window.parent.postMessage({
+          type: "recordFromIframe",
+          x: absX,
+          y: absY,
+          isRelative,
+          // 跨域 iframe 自己的 sessionStorage 隔离，必须用顶层下发的 sessionId
+          sessionId: window._acActiveSessionId || SESSION_ID,
+        }, "*");
+      } catch (err) { /* parent 不可达 */ }
+    }
+
+    // ---------- 处理来自 iframe 的录制消息 ----------
+    function handleRecordFromIframe(x, y) {
+      if (!state.rec.active) return;
+      const now = Date.now();
+      const prev = state.rec.actions.length
+        ? state.rec.actions[state.rec.actions.length - 1].timestamp
+        : state.rec.startTime;
+      state.rec.actions.push({
+        type: "click",
+        x: Math.round(x),
+        y: Math.round(y),
+        timestamp: now,
+        delta: now - prev,
+      });
+      console.log(`[录制] 跨域点击 (${x},${y}) 间隔 ${now - prev}ms`);
+      // 跨域无法高亮 iframe 内元素，视觉反馈留给顶层
+    }
+
+    // ---------- 把录制状态广播到所有 iframe ----------
+    // window.postMessage 不会自动广播到子 frame（WHATWG 规范），必须遍历 window.frames 显式发
+    function _broadcastRecordingState(recording) {
+      try {
+        for (let i = 0; i < window.frames.length; i++) {
+          try {
+            window.frames[i].postMessage({
+              type: "broadcastRecordingState",
+              recording,
+              sessionId: SESSION_ID,
+            }, "*");
+          } catch (e) {}
+        }
+      } catch (err) {}
+    }
+
+    // ---------- 开始录制 ----------
+    function start() {
+      if (state.rec.active) return;
+      state.rec.active = true;
+      GM_setValue(sk(Keys.REC), true); // 按 tab 隔离
+      state.rec.actions = [];
+      state.rec.startTime = Date.now();
+
+      // UI 状态（顶层）
+      if (isTop) {
+        const btn = document.getElementById("ac-record");
+        const status = document.getElementById("ac-status");
+        if (btn) { btn.textContent = "⏹ 停止录制"; btn.style.background = "#ff9800"; }
+        if (status) { status.textContent = "● 录制中"; status.style.color = "#ff9800"; }
+        window.addEventListener("click", _topClickHandler, true);
+      } else {
+        // iframe 内：先解绑再绑定（避免重复注册）
+        if (state.iframeRecordHandler) {
+          window.removeEventListener("click", state.iframeRecordHandler, true);
+        }
+        state.iframeRecordHandler = _iframeClickHandler;
+        window.addEventListener("click", state.iframeRecordHandler, true);
+      }
+
+      // 顶层广播到所有 iframe，让跨域 iframe 也开始监听
+      if (isTop) {
+        _broadcastRecordingState(true);
+        window._acSessionId = SESSION_ID;
+      }
+
+      console.log("🔴 录制开始");
+      // 通知独立窗口
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "statusUpdate", recording: true, running: state.run.active }, "*");
+      }
+    }
+
+    // ---------- 停止录制 + 生成序列 ----------
+    function stop() {
+      if (!state.rec.active) return;
+      state.rec.active = false;
+      GM_setValue(sk(Keys.REC), false); // 按 tab 隔离
+
+      // 清理录制高亮残留
+      document.querySelectorAll("[data-ac-prev-shadow]").forEach((el) => {
+        el.style.boxShadow = el.dataset.acPrevShadow;
+        delete el.dataset.acPrevShadow;
+      });
+
+      if (isTop) {
+        window.removeEventListener("click", _topClickHandler, true);
+        const btn = document.getElementById("ac-record");
+        const status = document.getElementById("ac-status");
+        if (btn) { btn.textContent = "⏺ 录制"; btn.style.background = "#d50000"; }
+        // updateUIStatus() 由 UI 模块提供；UI 未挂载时跳过
+        if (status && __acBus.updateUIStatus) __acBus.updateUIStatus();
+        _broadcastRecordingState(false);
+      } else {
+        // iframe 内：解绑自身 click 监听
+        if (state.iframeRecordHandler) {
+          window.removeEventListener("click", state.iframeRecordHandler, true);
+          state.iframeRecordHandler = null;
+        }
+      }
+
+      // 空录制
+      if (!state.rec.actions.length) {
+        alert("没有录制到任何操作");
+        if (state.ui.popupWin && !state.ui.popupWin.closed) {
+          state.ui.popupWin.postMessage({ type: "statusUpdate", recording: false, running: state.run.active }, "*");
+        }
+        return;
+      }
+
+      // 生成序列文本
+      let seq = "";
+      let prev = state.rec.startTime;
+      for (const act of state.rec.actions) {
+        const delay = act.timestamp - prev;
+        if (delay > 100) seq += `wait ${Math.round(delay)}\n`;
+        seq += `click ${act.x},${act.y}\n`;
+        prev = act.timestamp;
+      }
+
+      if (isTop) {
+        // 写回面板（UI 模块已挂载）
+        const ta = document.getElementById("ac-sequence");
+        const cb = document.getElementById("ac-use-seq");
+        if (ta) ta.value = seq.trim();
+        if (cb) { cb.checked = true; if (__acBus.toggleSeqUI) __acBus.toggleSeqUI(true); }
+        if (__acBus.saveUI) __acBus.saveUI();
+
+        // 面板边框闪烁（避免 panel 永久多出边框）
+        const panel = document.getElementById(Ids.PANEL);
+        if (panel) {
+          const inner = panel.firstElementChild;
+          if (inner) {
+            const oldBorder = inner.style.border;
+            inner.style.border = "2px solid #ff9800";
+            setTimeout(() => { inner.style.border = oldBorder; }, 2000);
+          }
+        }
+      } else {
+        // iframe 内录制结束：把序列发给顶层
+        try {
+          window.parent.postMessage({ type: "recordingComplete", sequence: seq.trim() }, "*");
+        } catch (err) {}
+      }
+
+      console.log("⏹ 录制结束，序列已生成");
+      alert(`录制完成，共 ${state.rec.actions.length} 个点击`);
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "statusUpdate", recording: false, running: state.run.active }, "*");
+        state.ui.popupWin.postMessage({ type: "setSequence", sequence: seq.trim() }, "*");
+      }
+    }
+
+    function toggle() {
+      if (state.rec.active) stop(); else start();
+    }
+
+    // 暴露：录制控制 + 跨域消息回调（被 Bridge 调用）
+    return { start, stop, toggle, handleRecordFromIframe, isRecording: () => state.rec.active };
+  })();
+
+  // ============================================================
+  // ----- Storage：GM 存储 / 预设 / 视口缩放 -----
+  // ============================================================
+  // 依赖：Keys 常量、state.recordViewportSize（录制时记录当前视口）
+  const Storage = (() => {
+    // ---------- 预设读写（按 host:port 隔离，写入新 key，读时双路回退到裸 key 兼容老预设） ----------
+    const getPresets = () => {
+      const v = GM_getValue(hk(Keys.PRESETS), null);
+      if (v !== null) return v;
+      // 回退到裸 key（老预设跨所有 host 共享，写入后会被覆盖到新 key）
+      return GM_getValue(Keys.PRESETS, []);
+    };
+    const setPresets = (p) => GM_setValue(hk(Keys.PRESETS), p);
+    const getCurrentPresetName = () => {
+      const v = GM_getValue(hk(Keys.CURRENT_PST), null);
+      if (v !== null && v !== "") return v;
+      return GM_getValue(Keys.CURRENT_PST, "");
+    };
+    const setCurrentPresetName = (n) => GM_setValue(hk(Keys.CURRENT_PST), n);
+
+    // ---------- 视口坐标缩放（兼容老预设：按比例缩放当前窗口下的坐标） ----------
+    function scaleSequenceInText(seqStr, fromW, fromH) {
+      const curW = window.innerWidth, curH = window.innerHeight;
+      if (!fromW || !fromH || !curW || !curH) return seqStr;
+      const sx = curW / fromW, sy = curH / fromH;
+      return seqStr
+        .split("\n")
+        .map((line) => {
+          const m = line.match(/^(\s*)click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/i);
+          if (!m) return line;
+          return `${m[1]}click ${Math.round(parseFloat(m[2]) * sx)},${Math.round(parseFloat(m[3]) * sy)}`;
+        })
+        .join("\n");
+    }
+
+    // ---------- 录制时记录视口（供重放时校验窗口大小） ----------
+    function recordViewport() {
+      state.recordViewportSize = { w: window.innerWidth, h: window.innerHeight };
+    }
+
+    // ---------- 保存预设 ----------
+    function savePreset() {
+      if (!isTop) return;
+      const nameInput = document.getElementById("ac-preset-name");
+      const name = nameInput?.value.trim();
+      if (!name) { alert("请输入预设名称"); return; }
+      const seq = document.getElementById("ac-sequence")?.value.trim();
+      if (!seq) { alert("序列为空"); return; }
+
+      const presets = getPresets();
+      const exist = presets.find((p) => p.name === name);
+      const viewport = { w: window.innerWidth, h: window.innerHeight };
+      if (exist) {
+        if (!confirm(`覆盖 "${name}" ？`)) return;
+        exist.sequence = seq;
+        exist.viewport = viewport;
+      } else {
+        presets.push({ name, sequence: seq, viewport });
+      }
+      setPresets(presets);
+      setCurrentPresetName(name);
+      if (__acBus.loadPresetList) __acBus.loadPresetList();
+      alert(`预设 "${name}" 已保存`);
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage(
+          { type: "presetList", presets: getPresets(), current: name }, "*",
+        );
+      }
+    }
+
+    // ---------- 加载预设（含视口缩放提示） ----------
+    // ---------- 加载预设（async：视口不匹配时等用户从弹层选处理方式） ----------
+    async function loadPreset() {
+      if (!isTop) return;
+      const sel = document.getElementById("ac-preset-select");
+      const name = sel?.value;
+      if (!name) { alert("请选择预设"); return; }
+      const presets = getPresets();
+      const found = presets.find((p) => p.name === name);
+      if (!found) { alert("预设不存在"); return; }
+
+      let sequence = found.sequence;
+      const vp = found.viewport;
+      if (vp && vp.w && vp.h) {
+        const curW = window.innerWidth, curH = window.innerHeight;
+        if (curW !== vp.w || curH !== vp.h) {
+          // 调 UI 模块提供的三按钮弹层，返回 'newWindow' / 'scale' / 'loadAsIs'
+          let choice = "loadAsIs";
+          if (__acBus.showResizeChoice) {
+            choice = await __acBus.showResizeChoice({
+              savedW: vp.w, savedH: vp.h, curW, curH,
+            });
+          } else {
+            // UI 未挂载（极少见）：降级走 scale
+            console.warn("[预设] 弹层未注册，降级为按比例缩放");
+            choice = "scale";
+          }
+          if (choice === "scale") {
+            sequence = scaleSequenceInText(sequence, vp.w, vp.h);
+            console.log(`[预设] 按比例缩放坐标加载: ${vp.w}x${vp.h} -> ${curW}x${curH}`);
+          } else if (choice === "newWindow") {
+            // window.open 打开新窗口到目标尺寸（resizeTo 被拦截时的兑底）
+            try {
+              const features = `width=${vp.w},height=${vp.h},left=${Math.max(0, Math.round((screen.width - vp.w) / 2))},top=${Math.max(0, Math.round((screen.height - vp.h) / 2))}`;
+              const w = window.open(location.href, "_blank", features);
+              if (!w) {
+                alert("浏览器拦截了弹窗，请允许后重试");
+                return;
+              }
+              console.log(`[预设] 已打开新窗口 ${vp.w}x${vp.h}，请在新窗口中点加载`);
+              // 不在原窗口加载：直接 return
+              return;
+            } catch (e) {
+              console.warn("[预设] window.open 失败:", e);
+              alert(`打开新窗口失败：${e.message}\n请手动调整窗口大小后重试加载。`);
+              return;
+            }
+          } else {
+            // choice === "loadAsIs"：原坐标直接加载，不做视口处理
+            console.log(`[预设] 原样加载 ${curW}x${curH}（预设 ${vp.w}x${vp.h}）`);
+          }
+        }
+      }
+
+      const ta = document.getElementById("ac-sequence");
+      const cb = document.getElementById("ac-use-seq");
+      if (ta) ta.value = sequence;
+      if (cb) { cb.checked = true; if (__acBus.toggleSeqUI) __acBus.toggleSeqUI(true); }
+      setCurrentPresetName(name);
+      if (__acBus.loadPresetList) __acBus.loadPresetList();
+      if (__acBus.saveUI) __acBus.saveUI();
+      // 同步序列到独立窗口
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "setSequence", sequence }, "*");
+      }
+    }
+
+    // ---------- 刷新预设下拉（UI 模块挂载后调用） ----------
+    function refreshPresetList() {
+      if (!isTop) return;
+      const sel = document.getElementById("ac-preset-select");
+      if (!sel) return;
+      sel.innerHTML = '<option value="">-- 选择预设 --</option>';
+      getPresets().forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name;
+        sel.appendChild(opt);
+      });
+      const cur = getCurrentPresetName();
+      if (cur && getPresets().some((p) => p.name === cur)) sel.value = cur;
+      else sel.value = "";
+    }
+
+    return {
+      getPresets, setPresets, getCurrentPresetName, setCurrentPresetName,
+      scaleSequenceInText, recordViewport,
+      savePreset, loadPreset, refreshPresetList,
+    };
+  })();
+
+  // ============================================================
+  // Loop  ── 单点/序列循环控制（依赖 Clicker + Storage 配置）
+  // ============================================================
+  // 迁移原 §7 "循环控制"：把裸变量 isRunning/timerId/seqStopper → state.run.*
+  const Loop = (() => {
+    // ---------- 读配置 ----------
+    function getConfig() {
+      return {
+        x:          GM_getValue(sk(Keys.X), 500),
+        y:          GM_getValue(sk(Keys.Y), 300),
+        interval:   GM_getValue(sk(Keys.INTERVAL), 1000),
+        sequence:   GM_getValue(sk(Keys.SEQ_STR), "click 500,300\nwait 500\nclick 600,400"),
+        useSequence:GM_getValue(sk(Keys.USE_SEQ), false),
+        enabled:    GM_getValue(sk(Keys.ENABLED), false),
+      };
+    }
+
+    // ---------- 启动循环 ----------
+    function start() {
+      stop();
+      const cfg = getConfig();
+      if (cfg.useSequence) {
+        state.run.stopper = Clicker.executeSequence(cfg.sequence, true);
+      } else {
+        Clicker.clickAtTopCoords(cfg.x, cfg.y);
+        state.run.timerId = setInterval(() => {
+          Clicker.clickAtTopCoords(cfg.x, cfg.y);
+        }, cfg.interval);
+        state.run.stopper = () => {
+          if (state.run.timerId) { clearInterval(state.run.timerId); state.run.timerId = null; }
+        };
+      }
+      state.run.active = true;
+      GM_setValue(sk(Keys.ENABLED), true);
+      if (isTop && __acBus.updateUIStatus) __acBus.updateUIStatus();
+      console.log(cfg.useSequence ? "[序列循环] 已启动" : `[单点循环] (${cfg.x},${cfg.y}) 间隔 ${cfg.interval}ms`);
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "statusUpdate", running: true, recording: state.rec.active }, "*");
+        state.ui.popupWin.postMessage({ type: "setSequence", sequence: cfg.sequence || "" }, "*");
+      }
+    }
+
+    // ---------- 停止循环 ----------
+    function stop() {
+      if (state.run.timerId) { clearInterval(state.run.timerId); state.run.timerId = null; }
+      if (state.run.stopper) { state.run.stopper(); state.run.stopper = null; }
+      state.run.active = false;
+      GM_setValue(sk(Keys.ENABLED), false);
+      if (isTop && __acBus.updateUIStatus) __acBus.updateUIStatus();
+      // 顺手停录制（保留原行为：stopLoop 隐含 stopRecording）
+      if (state.rec.active) Recorder.stop();
+      console.log("[循环] 已停止");
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "statusUpdate", running: false, recording: state.rec.active }, "*");
+      }
+    }
+
+    function toggle() {
+      if (state.run.active) stop(); else start();
+    }
+
+    return { getConfig, start, stop, toggle };
+  })();
+
+  // ============================================================
+  // ----- Popout：独立窗口（写入 HTML + 双向 postMessage） -----
+  // ============================================================
+  // 依赖：state.ui.popupWin / Storage / Loop / Recorder
+  const Popout = (() => {
+    // 弹窗 HTML 模板（保持原版样式不变；id 全部带 'x' 前缀以示区别）
+    const POPUP_HTML = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>点击器</title>
+<style>body{background:#1a1a2e;color:#eee;font-family:monospace;padding:12px;}
+#panel{max-width:400px;margin:auto;background:#1a1a2e;border:1px solid #00bcd4;border-radius:10px;padding:14px;}
+input,select,textarea{background:#222;color:#fff;border:1px solid #444;padding:2px 6px;font-family:monospace;}
+textarea{width:100%;background:#111;color:#0f0;padding:4px;}
+button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight:bold;}
+</style></head>
+<body>
+<div id="panel">
+<div style="display:flex;justify-content:space-between;border-bottom:1px solid #333;padding-bottom:6px;">
+<strong style="color:#00bcd4;">🎯 点击器</strong>
+<span id="status" style="color:#ff0;">● 停止</span>
+</div>
+<div id="body">
+<div><label>X: <input id="x" type="number" style="width:60px;"></label> <label>Y: <input id="y" type="number" style="width:60px;"></label></div>
+<div><label>间隔(ms): <input id="interval" type="number" style="width:70px;" value="1000"></label></div>
+<div><label><input type="checkbox" id="useSeq"> 序列模式</label></div>
+<div id="seqRow" style="display:none;"><textarea id="sequence" rows="4" style="width:100%;"></textarea></div>
+<div><input id="presetName" placeholder="预设名"> <button id="savePreset" style="background:#4caf50;color:#fff;">保存</button></div>
+<div><select id="presetSelect"></select> <button id="loadPreset" style="background:#2196f3;color:#fff;">加载</button> <button id="delPreset" style="background:#f44336;color:#fff;">删除</button></div>
+<div><button id="startBtn" style="background:#00c853;color:#fff;">▶ 启动</button> <button id="stopBtn" style="background:#d50000;color:#fff;">⏹ 停止</button> <button id="recordBtn" style="background:#d50000;color:#fff;">⏺ 录制</button> <button id="captureBtn" style="background:#2962ff;color:#fff;">🎯 取坐标</button></div>
+<div><button id="closeBtn" style="background:#555;color:#fff;">× 关闭</button></div>
+</div>
+</div>
+<script>
+(function() {
+    const $ = (id) => document.getElementById(id);
+    const status = $('status'), recordBtn = $('recordBtn');
+    const startBtn = $('startBtn'), stopBtn = $('stopBtn'), captureBtn = $('captureBtn');
+    const closeBtn = $('closeBtn'), useSeqCb = $('useSeq'), seqRow = $('seqRow');
+    const xInp = $('x'), yInp = $('y'), intervalInp = $('interval'), seqText = $('sequence');
+    const presetName = $('presetName'), savePresetBtn = $('savePreset');
+    const presetSelect = $('presetSelect'), loadPresetBtn = $('loadPreset'), delPresetBtn = $('delPreset');
+
+    function sendMsg(type, data) { if (window.opener && !window.opener.closed) window.opener.postMessage({ type, data }, '*'); }
+
+    window.addEventListener('message', function(e) {
+        const msg = e.data;
+        if (!msg || !msg.type) return;
+        switch(msg.type) {
+            case 'setConfig':
+                xInp.value = msg.data.x || 500;
+                yInp.value = msg.data.y || 300;
+                intervalInp.value = msg.data.interval || 1000;
+                useSeqCb.checked = msg.data.useSequence || false;
+                seqText.value = msg.data.sequence || '';
+                toggleSeq(useSeqCb.checked);
+                break;
+            case 'statusUpdate':
+                if (msg.recording) { status.textContent = '● 录制中'; status.style.color = '#ff9800'; recordBtn.textContent = '⏹ 停止录制'; recordBtn.style.background = '#ff9800'; }
+                else if (msg.running) { status.textContent = '● 运行中'; status.style.color = '#00c853'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
+                else { status.textContent = '● 停止'; status.style.color = '#ff0'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
+                startBtn.disabled = msg.running; stopBtn.disabled = !msg.running;
+                break;
+            case 'setSequence': seqText.value = msg.sequence; break;
+            case 'presetList':
+                const sel = presetSelect;
+                sel.innerHTML = '<option value="">-- 选择预设 --</option>';
+                msg.presets.forEach(p => { const opt = document.createElement('option'); opt.value = p.name; opt.textContent = p.name; sel.appendChild(opt); });
+                if (msg.current) sel.value = msg.current;
+                break;
+        }
+    });
+
+    function toggleSeq(show) { seqRow.style.display = show ? 'block' : 'none'; }
+    useSeqCb.addEventListener('change', function() { toggleSeq(this.checked); sendMsg('saveConfig', getUIValues()); });
+
+    function getUIValues() {
+        return { x: parseInt(xInp.value)||0, y: parseInt(yInp.value)||0, interval: parseInt(intervalInp.value)||1000, useSequence: useSeqCb.checked, sequence: seqText.value };
+    }
+
+    [xInp, yInp, intervalInp, seqText].forEach(el => el.addEventListener('change', () => sendMsg('saveConfig', getUIValues())));
+    startBtn.addEventListener('click', () => sendMsg('start'));
+    stopBtn.addEventListener('click', () => sendMsg('stop'));
+    recordBtn.addEventListener('click', () => sendMsg('toggleRecording'));
+    captureBtn.addEventListener('click', () => sendMsg('captureCoordinate'));
+    closeBtn.addEventListener('click', () => window.close());
+
+    savePresetBtn.addEventListener('click', function() {
+        const name = presetName.value.trim();
+        if (!name) { alert('请输入名称'); return; }
+        const seq = seqText.value.trim();
+        if (!seq) { alert('序列为空'); return; }
+        sendMsg('savePreset', { name, sequence: seq });
+    });
+    loadPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } sendMsg('loadPreset', name); });
+    delPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } if (confirm('删除 "' + name + '" ？')) sendMsg('deletePreset', name); });
+
+    setTimeout(() => { sendMsg('getConfig'); sendMsg('getStatus'); sendMsg('getPresetList'); }, 100);
+    window.addEventListener('beforeunload', () => sendMsg('popupClosed'));
+    console.log('[弹出窗口] 已加载');
+})();
+</script>
+</body></html>`;
+
+    function open() {
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.focus();
+        return;
+      }
+      // 弹窗前先保存 UI 配置（避免上层 UI 模块未挂载时丢失）
+      if (__acBus.saveUI) __acBus.saveUI();
+
+      const w = window.open("", "_blank", "width=420,height=620,resizable=yes,scrollbars=yes");
+      if (!w) { alert("请允许弹出窗口"); return; }
+      state.ui.popupWin = w;
+
+      // 强制设置弹窗尺寸 + 居中（features 被忽略/拦截器干预时兜底）
+      try {
+        w.resizeTo(420, 620);
+        const left = Math.round((screen.width - 420) / 2);
+        const top  = Math.round((screen.height - 620) / 2);
+        w.moveTo(left, top);
+      } catch (e) { /* resizeTo 在某些浏览器可能被禁用 */ }
+
+      const doc = w.document;
+      doc.write(POPUP_HTML);
+      doc.close();
+
+      // HTML 写入后再 resize 一次（部分"自动调整窗口大小"的浏览器需要）
+      try { w.resizeTo(420, 620); } catch (e) {}
+
+      // 打开弹窗后隐藏主面板
+      if (isTop) {
+        const panel = document.getElementById(Ids.PANEL);
+        if (panel) panel.style.display = "none";
+      }
+      // 轮询检测弹窗关闭
+      const check = setInterval(() => {
+        if (!state.ui.popupWin || state.ui.popupWin.closed) {
+          clearInterval(check);
+          state.ui.popupWin = null;
+          if (isTop) {
+            const panel = document.getElementById(Ids.PANEL);
+            if (panel) panel.style.display = "";
+          }
+          console.log("[弹出窗口] 已关闭");
+        }
+      }, 500);
+    }
+
+    return { open };
+  })();
+
+  // ============================================================
+  // ----- Bridge：postMessage 信任策略 + iframe↔top 路由 -----
+  // ============================================================
+  // 所有帧都注册；按 isTop 分流路由目标
+  // 信任策略：
+  //   e.source === window         : 自己发的
+  //   e.source === window.parent  : 父窗口
+  //   e.source === window.top     : 顶层
+  //   同源 frame                  : URL origin 一致
+  //   跨域 frame                  : 顶层不放行，iframe 内可放宽（恶意站拿不到 window 引用）
+  //   例外：recordFromIframe / broadcastRecordingState 携带合法 sessionId 时顶层也放行
+  //         （恶意跨域站猜不到 sessionId）
+  const Bridge = (() => {
+    // ---------- 信任校验 ----------
+    function _isTrusted(e) {
+      const data = e.data;
+      try {
+        if (e.source === window) return true;
+        if (e.source === window.parent) return true;
+        if (e.source === window.top) return true;
+        if (e.origin && new URL(e.origin).origin === location.origin) return true;
+        // 跨域：iframe 内放行；顶层除两个携带合法 sessionId 的消息外不放行
+        if (!isTop) return true;
+        if (data && data.type === "recordFromIframe" && data.sessionId === SESSION_ID) return true;
+        if (data && data.type === "broadcastRecordingState" && data.sessionId === SESSION_ID) return true;
+        return false;
+      } catch (err) {
+        return !isTop;
+      }
+    }
+
+    // ---------- 顶层：iframe 内 executeClick 的回放 ----------
+    function _onExecuteClick(data, e) {
+      // 在 iframe 内执行点击（顶层收到此消息会忽略——这是顶层→iframe 的指令）
+      if (!isTop) {
+        const el = document.elementFromPoint(data.x, data.y);
+        if (el) {
+          const opts = { bubbles: true, cancelable: true, clientX: data.x, clientY: data.y };
+          el.dispatchEvent(new MouseEvent("mousedown", opts));
+          el.dispatchEvent(new MouseEvent("mouseup", opts));
+          el.dispatchEvent(new MouseEvent("click", opts));
+          try { el.click(); } catch (err) {}
+          console.log(`[iframe] 点击坐标 (${data.x}, ${data.y}) 元素 ${el.tagName}`);
+        } else {
+          console.warn("[iframe] 坐标无元素");
+        }
+      }
+    }
+
+    // ---------- iframe 端响应顶层广播的录制状态 ----------
+    function _onBroadcastRecordingState(data) {
+      if (isTop) return;
+      // sessionId 不一致时，采纳顶层下发的 sessionId 作为本帧的有效标识（跨域 sessionStorage 隔离场景）
+      if (data.sessionId && data.sessionId !== SESSION_ID) {
+        window._acActiveSessionId = data.sessionId;
+      }
+      // 直接调 M2.Recorder 的 start/stop，避免重复实现 click 监听逻辑
+      if (data.recording) Recorder.start();
+      else Recorder.stop();
+    }
+
+    // ---------- 顶层收到子帧的跨域录制上报 ----------
+    function _onRecordFromIframe(data, e) {
+      if (!isTop) return;
+      if (data.sessionId && data.sessionId !== SESSION_ID) return;
+      let x = data.x, y = data.y;
+      // isRelative=true 说明 iframe 端拿不到 frameElement，顶层反查修正
+      try {
+        if (data.isRelative && e.source && e.source !== window) {
+          let targetFrameEl = null;
+          for (let i = 0; i < window.frames.length; i++) {
+            if (window.frames[i] === e.source) {
+              targetFrameEl =
+                document.getElementsByTagName("iframe")[i] ||
+                window.frames[i].frameElement;
+              break;
+            }
+          }
+          if (targetFrameEl && targetFrameEl.getBoundingClientRect) {
+            const rect = targetFrameEl.getBoundingClientRect();
+            x = Math.round(rect.left + x);
+            y = Math.round(rect.top + y);
+          }
+        }
+      } catch (rectErr) {
+        console.warn("[点击器] 反查 iframe 位置失败:", rectErr);
+      }
+      if (typeof x === "number" && typeof y === "number") {
+        Recorder.handleRecordFromIframe(x, y);
+      }
+    }
+
+    // ---------- 顶层收到 iframe 发来的录制完成序列 ----------
+    function _onRecordingComplete(data) {
+      if (!isTop) return;
+      const ta = document.getElementById("ac-sequence");
+      const cb = document.getElementById("ac-use-seq");
+      if (ta) {
+        ta.value = ta.value.trim() ? ta.value.trim() + "\n" + data.sequence : data.sequence;
+      }
+      if (cb) cb.checked = true;
+      if (__acBus.saveUI) __acBus.saveUI();
+      alert("已接收到 iframe 录制的序列");
+    }
+
+    // ---------- 顶层响应弹窗的查询 ----------
+    function _onGetConfig(e) {
+      if (!isTop || !e.source || e.source === window) return;
+      const cfg = Loop.getConfig();
+      e.source.postMessage({ type: "setConfig", data: cfg }, "*");
+    }
+    function _onGetStatus(e) {
+      if (!isTop || !e.source || e.source === window) return;
+      e.source.postMessage({
+        type: "statusUpdate",
+        running: state.run.active,
+        recording: state.rec.active,
+      }, "*");
+    }
+    function _onGetPresetList(e) {
+      if (!isTop || !e.source || e.source === window) return;
+      e.source.postMessage({
+        type: "presetList",
+        presets: Storage.getPresets(),
+        current: Storage.getCurrentPresetName(),
+      }, "*");
+    }
+
+    // ---------- 顶层接收弹窗的配置写入 ----------
+    function _onSaveConfig(data) {
+      if (!isTop || !data || !data.data) return;
+      const d = data.data;
+      GM_setValue(sk(Keys.X), d.x);
+      GM_setValue(sk(Keys.Y), d.y);
+      GM_setValue(sk(Keys.INTERVAL), d.interval);
+      GM_setValue(sk(Keys.USE_SEQ), d.useSequence);
+      GM_setValue(sk(Keys.SEQ_STR), d.sequence);
+    }
+
+    // ---------- 顶层：start/stop/toggleRecording/captureCoordinate 转发 ----------
+    function _onStart()    { if (isTop) Loop.start(); }
+    function _onStop()     { if (isTop) Loop.stop(); }
+    function _onToggleRec(){ if (isTop) Recorder.toggle(); }
+    function _onCapture()  { if (isTop) { const btn = document.getElementById("ac-capture"); if (btn) btn.click(); } }
+
+    // ---------- 弹窗预设操作转发 ----------
+    function _onSavePreset(data) {
+      if (!isTop) return;
+      const name = data?.data?.name, seq = data?.data?.sequence;
+      if (!name || !seq) return;
+      const nameInput = document.getElementById("ac-preset-name");
+      const ta = document.getElementById("ac-sequence");
+      if (nameInput) nameInput.value = name;
+      if (ta) ta.value = seq;
+      Storage.savePreset();
+    }
+    function _onLoadPreset(data) {
+      if (!isTop) return;
+      const name = data?.data;
+      const sel = document.getElementById("ac-preset-select");
+      if (sel && name) { sel.value = name; Storage.loadPreset(); }
+    }
+    function _onDeletePreset(data) {
+      if (!isTop) return;
+      const name = data?.data;
+      if (!name) return;
+      // 复用 Storage 预设删除逻辑
+      const presets = Storage.getPresets().filter((p) => p.name !== name);
+      Storage.setPresets(presets);
+      if (Storage.getCurrentPresetName() === name) Storage.setCurrentPresetName("");
+      if (__acBus.loadPresetList) __acBus.loadPresetList();
+      if (state.ui.popupWin && !state.ui.popupWin.closed) {
+        state.ui.popupWin.postMessage({ type: "presetList", presets: Storage.getPresets(), current: "" }, "*");
+      }
+      alert(`已删除 "${name}"`);
+    }
+
+    // ---------- 主入口：注册 message 监听 ----------
+    function install() {
+      // 实现 M0.bus.installMessageBridge 的占位
+      bus.installMessageBridge = () => bus;
+      window.addEventListener("message", function (e) {
+        const data = e.data;
+        if (!data || !data.type) return;
+        if (!_isTrusted(e)) {
+          console.warn("[点击器] 拒绝可疑 postMessage，origin:", e.origin, "source:", e.source);
+          return;
+        }
+        switch (data.type) {
+          case "executeClick":              _onExecuteClick(data, e); break;
+          case "broadcastRecordingState":   _onBroadcastRecordingState(data); break;
+          case "recordFromIframe":          _onRecordFromIframe(data, e); break;
+          case "recordingComplete":         _onRecordingComplete(data); break;
+          case "getConfig":                 _onGetConfig(e); break;
+          case "getStatus":                 _onGetStatus(e); break;
+          case "getPresetList":             _onGetPresetList(e); break;
+          case "saveConfig":                _onSaveConfig(data); break;
+          case "start":                     _onStart(); break;
+          case "stop":                      _onStop(); break;
+          case "toggleRecording":           _onToggleRec(); break;
+          case "captureCoordinate":         _onCapture(); break;
+          case "savePreset":                _onSavePreset(data); break;
+          case "loadPreset":                _onLoadPreset(data); break;
+          case "deletePreset":              _onDeletePreset(data); break;
+          case "popupClosed":               state.ui.popupWin = null; break;
+        }
+      });
+      console.log("[M5] postMessage bridge 已安装");
+    }
+
+    return { install };
+  })();
+
+  // ============================================================
+  // ----- UI：面板/气泡 DOM + 显隐 + 拖拽 + 事件绑定 -----
+  // ============================================================
+  // 仅顶层挂载；依赖：state.ui.* / Loop / Recorder / Storage / Popout
+  const UI = (() => {
+    // ---------- 面板 HTML ----------
+    const PANEL_HTML = `<div style="background:#1a1a2e;color:#eee;padding:10px 14px;border-radius:10px;font-family:monospace;font-size:13px;min-width:300px;max-width:400px;box-shadow:0 0 20px rgba(0,200,255,0.2);border:1px solid #00bcd4;">
+            <div data-ac-drag-handle style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #333;padding-bottom:6px;margin-bottom:8px;">
+                <strong style="color:#00bcd4;">🎯 点击器</strong>
+                <div style="display:flex;align-items:center;gap:6px;">
+                    <span id="ac-status" style="color:#ff0;font-size:12px;">● 停止</span>
+                    <button id="ac-popout-btn" style="background:transparent;color:#ffa500;border:1px solid #ffa500;border-radius:3px;cursor:pointer;font-size:14px;padding:0 6px;" title="弹出独立窗口">🪟</button>
+                    <button id="ac-toggle-btn" style="background:transparent;color:#00bcd4;border:1px solid #00bcd4;border-radius:3px;cursor:pointer;font-size:16px;padding:0 6px;">▼</button>
+                    <button id="ac-close-btn" style="background:transparent;color:#ff4444;border:1px solid #ff4444;border-radius:3px;cursor:pointer;font-size:16px;padding:0 6px;">✕</button>
+                </div>
+            </div>
+            <div id="ac-body">
+                <div style="margin-bottom:6px;">
+                    <label>X: <input id="ac-x" type="number" style="width:60px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;"></label>
+                    <label>Y: <input id="ac-y" type="number" style="width:60px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;"></label>
+                    <label style="margin-left:8px;">间隔(ms): <input id="ac-interval" type="number" style="width:70px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;" value="1000"></label>
+                </div>
+                <div style="margin-bottom:4px;border-top:1px dashed #333;padding-top:6px;">
+                    <label style="color:#00bcd4;"><input type="checkbox" id="ac-use-seq"> 序列模式</label>
+                </div>
+                <div id="ac-seq-row" style="display:none;margin-bottom:4px;">
+                    <textarea id="ac-sequence" rows="4" style="width:100%;background:#111;color:#0f0;border:1px solid #444;border-radius:3px;padding:4px;font-size:12px;resize:vertical;font-family:monospace;"></textarea>
+                    <div style="font-size:11px;color:#666;">每行: click x,y 或 wait ms</div>
+                </div>
+                <div style="margin-top:6px;border-top:1px dashed #333;padding-top:6px;">
+                    <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">
+                        <input id="ac-preset-name" type="text" style="flex:1;background:#222;color:#fff;border:1px solid #444;padding:2px 6px;min-width:80px;" placeholder="预设名称">
+                        <button id="ac-preset-save" style="background:#4caf50;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">💾 保存</button>
+                    </div>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                        <select id="ac-preset-select" style="flex:1;background:#222;color:#fff;border:1px solid #444;padding:2px;min-width:80px;">
+                            <option value="">-- 选择预设 --</option>
+                        </select>
+                        <button id="ac-preset-load" style="background:#2196f3;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📂 加载</button>
+                        <button id="ac-preset-delete" style="background:#f44336;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">🗑 删除</button>
+                    </div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;border-top:1px solid #333;padding-top:8px;">
+                    <button id="ac-start" style="background:#00c853;color:#fff;border:none;padding:4px 14px;border-radius:4px;cursor:pointer;font-weight:bold;">▶ 启动</button>
+                    <button id="ac-stop" style="background:#d50000;color:#fff;border:none;padding:4px 14px;border-radius:4px;cursor:pointer;font-weight:bold;">⏹ 停止</button>
+                    <button id="ac-record" style="background:#d50000;color:#fff;border:none;padding:4px 10px;border-radius:4px;cursor:pointer;font-weight:bold;">⏺ 录制</button>
+                    <button id="ac-capture" style="background:#2962ff;color:#fff;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">🎯 取坐标</button>
+                </div>
+                <div style="font-size:11px;color:#555;margin-top:5px;">🌐 支持跨域 iframe 点击与控制</div>
+            </div>
+        </div>`;
+
+    // ---------- 通用拖拽（可拖 + 边界裁剪 + 位置记忆 + click 抑制） ----------
+    function attachDraggable(el, handle, storageKey) {
+      handle.style.cursor = "move";
+      const saved = GM_getValue(sk(storageKey), null);
+      if (saved && typeof saved.left === "number" && typeof saved.top === "number") {
+        el.style.left = saved.left + "px";
+        el.style.top = saved.top + "px";
+        el.style.right = "auto";
+        el.style.bottom = "auto";
+      } else {
+        el.style.right = "20px";
+        el.style.bottom = "20px";
+        el.style.left = "auto";
+        el.style.top = "auto";
+      }
+      function clampToViewport() {
+        const rect = el.getBoundingClientRect();
+        const margin = 4;
+        let left = parseFloat(el.style.left) || rect.left;
+        let top = parseFloat(el.style.top) || rect.top;
+        const maxLeft = window.innerWidth - rect.width - margin;
+        const maxTop = window.innerHeight - rect.height - margin;
+        if (left < margin) left = margin;
+        if (top < margin) top = margin;
+        if (left > maxLeft) left = maxLeft;
+        if (top > maxTop) top = maxTop;
+        el.style.left = left + "px";
+        el.style.top = top + "px";
+        el.style.right = "auto";
+        el.style.bottom = "auto";
+      }
+      setTimeout(clampToViewport, 0);
+      window.addEventListener("resize", clampToViewport);
+
+      let dragging = false, dragMoved = false;
+      let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+      const DRAG_THRESHOLD = 6;
+
+      handle.addEventListener("mousedown", function (e) {
+        if (e.button !== 0) return;
+        if (el.__acDragCooldownUntil && Date.now() < el.__acDragCooldownUntil) return;
+        if (el.id === Ids.PANEL && e.target.closest("button, a, input, select, textarea, label")) return;
+        dragging = true;
+        dragMoved = false;
+        startX = e.clientX; startY = e.clientY;
+        const rect = el.getBoundingClientRect();
+        if (el.style.left === "" || el.style.left === "auto") el.style.left = rect.left + "px";
+        if (el.style.top === "" || el.style.top === "auto") el.style.top = rect.top + "px";
+        el.style.right = "auto";
+        el.style.bottom = "auto";
+        startLeft = parseFloat(el.style.left);
+        startTop = parseFloat(el.style.top);
+        const oldTrans = el.style.transition;
+        el.style.transition = "none";
+        el.__acOldTransition = oldTrans;
+        e.preventDefault();
+      });
+
+      function onMove(e) {
+        if (!dragging) return;
+        const dx = e.clientX - startX, dy = e.clientY - startY;
+        if (!dragMoved && Math.hypot(dx, dy) > DRAG_THRESHOLD) dragMoved = true;
+        if (!dragMoved) return;
+        const rect = el.getBoundingClientRect();
+        const maxLeft = window.innerWidth - rect.width - 4;
+        const maxTop = window.innerHeight - rect.height - 4;
+        let newLeft = startLeft + dx;
+        let newTop = startTop + dy;
+        if (newLeft < 4) newLeft = 4;
+        if (newTop < 4) newTop = 4;
+        if (newLeft > maxLeft) newLeft = maxLeft;
+        if (newTop > maxTop) newTop = maxTop;
+        el.style.left = newLeft + "px";
+        el.style.top = newTop + "px";
+      }
+      function onUp() {
+        if (!dragging) return;
+        dragging = false;
+        el.style.transition = el.__acOldTransition || "";
+        if (dragMoved) {
+          clampToViewport();
+          try {
+            GM_setValue(sk(storageKey), {
+              left: parseFloat(el.style.left) || 0,
+              top: parseFloat(el.style.top) || 0,
+            });
+          } catch (e) {}
+          el.__acJustDragged = true;
+          setTimeout(() => { el.__acJustDragged = false; }, 80);
+          const stop = function (ev) { ev.stopPropagation(); ev.preventDefault(); };
+          document.addEventListener("click", stop, true);
+          setTimeout(() => document.removeEventListener("click", stop, true), 80);
+        }
+      }
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    }
+
+    // ---------- UI 状态：loadUI / saveUI / updateUIStatus / toggleSeqUI / applyCollapse ----------
+    function saveUI() {
+      if (!isTop) return;
+      const x = document.getElementById("ac-x");
+      const y = document.getElementById("ac-y");
+      const interval = document.getElementById("ac-interval");
+      const useSeq = document.getElementById("ac-use-seq");
+      const seq = document.getElementById("ac-sequence");
+      if (x) GM_setValue(sk(Keys.X), parseInt(x.value) || 0);
+      if (y) GM_setValue(sk(Keys.Y), parseInt(y.value) || 0);
+      if (interval) GM_setValue(sk(Keys.INTERVAL), parseInt(interval.value) || 1000);
+      if (useSeq) GM_setValue(sk(Keys.USE_SEQ), useSeq.checked);
+      if (seq) GM_setValue(sk(Keys.SEQ_STR), seq.value);
+    }
+
+    function loadUI() {
+      if (!isTop) return;
+      const cfg = Loop.getConfig();
+      const x = document.getElementById("ac-x");
+      const y = document.getElementById("ac-y");
+      const interval = document.getElementById("ac-interval");
+      const useSeq = document.getElementById("ac-use-seq");
+      const seq = document.getElementById("ac-sequence");
+      if (x) x.value = cfg.x;
+      if (y) y.value = cfg.y;
+      if (interval) interval.value = cfg.interval;
+      if (useSeq) useSeq.checked = cfg.useSequence;
+      if (seq) seq.value = cfg.sequence;
+      toggleSeqUI(cfg.useSequence);
+      updateUIStatus();
+      if (cfg.enabled) setTimeout(() => Loop.start(), 500); // cfg 来自 sk 版本,天然隔离
+    }
+
+    function updateUIStatus() {
+      if (!isTop) return;
+      const status = document.getElementById("ac-status");
+      const startBtn = document.getElementById("ac-start");
+      const stopBtn = document.getElementById("ac-stop");
+      if (!status) return;
+      if (state.rec.active) {
+        status.textContent = "● 录制中";
+        status.style.color = "#ff9800";
+        if (startBtn) startBtn.disabled = true;
+        if (stopBtn) stopBtn.disabled = false;
+        return;
+      }
+      status.textContent = state.run.active ? "● 运行中" : "● 停止";
+      status.style.color = state.run.active ? "#00c853" : "#ff0";
+      if (startBtn) startBtn.disabled = state.run.active;
+      if (stopBtn) stopBtn.disabled = !state.run.active;
+    }
+
+    function toggleSeqUI(show) {
+      if (!isTop) return;
+      const row = document.getElementById("ac-seq-row");
+      if (row) row.style.display = show ? "block" : "none";
+    }
+
+    function applyCollapse(collapsed) {
+      if (!isTop) return;
+      const body = document.getElementById("ac-body");
+      const toggleBtn = document.getElementById("ac-toggle-btn");
+      if (!body || !toggleBtn) return;
+      if (collapsed) { body.style.display = "none"; toggleBtn.textContent = "▼"; }
+      else            { body.style.display = "";     toggleBtn.textContent = "▲"; }
+    }
+
+    // ---------- 面板显隐 ----------
+    function showPanel(panel) {
+      if (state.ui.panelShown) return;
+      state.ui.panelShown = true;
+      panel.style.display = "";
+      panel.__acDragCooldownUntil = Date.now() + 200;
+      requestAnimationFrame(() => {
+        panel.style.opacity = "1";
+        panel.style.transform = "scale(1) translateY(0)";
+        panel.style.pointerEvents = "auto";
+      });
+    }
+    function hidePanel(panel) {
+      if (!state.ui.panelShown) return;
+      state.ui.panelShown = false;
+      panel.style.opacity = "0";
+      panel.style.transform = "scale(0.95) translateY(8px)";
+      panel.style.pointerEvents = "none";
+      setTimeout(() => { if (!state.ui.panelShown) panel.style.display = "none"; }, 220);
+    }
+    function togglePanel(panel) {
+      state.ui.panelShown ? hidePanel(panel) : showPanel(panel);
+    }
+
+    // ---------- 加载预设：三按钮弹层（newWindow / scale / loadAsIs） ----------
+    // 返回 Promise，resolve 'newWindow' | 'scale' | 'loadAsIs'
+    function showResizeChoice({ savedW, savedH, curW, curH }) {
+      return new Promise((resolve) => {
+        // overlay
+        const overlay = document.createElement("div");
+        overlay.style.cssText =
+          "position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.55);z-index:99999999;display:flex;align-items:center;justify-content:center;font-family:monospace;";
+
+        // 弹层主体
+        const box = document.createElement("div");
+        box.style.cssText =
+          "background:#1a1a2e;color:#eee;border:1px solid #00bcd4;border-radius:10px;padding:18px 22px;min-width:360px;max-width:90vw;box-shadow:0 0 30px rgba(0,188,212,0.4);";
+
+        // 标题
+        const title = document.createElement("div");
+        title.textContent = "⚠ 窗口尺寸不匹配";
+        title.style.cssText = "color:#ffa500;font-size:15px;font-weight:bold;margin-bottom:10px;";
+
+        // 说明
+        const desc = document.createElement("div");
+        desc.style.cssText = "font-size:12px;line-height:1.6;margin-bottom:14px;";
+        desc.innerHTML =
+          `预设保存于 <span style="color:#0f0;">${savedW}x${savedH}</span>，` +
+          `当前窗口为 <span style="color:#ff5252;">${curW}x${curH}</span>。<br>` +
+          `请选择加载方式：`;
+
+        // 按钮容器
+        const btns = document.createElement("div");
+        btns.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;";
+
+        const makeBtn = (text, bg, hoverBg) => {
+          const b = document.createElement("button");
+          b.textContent = text;
+          b.style.cssText = `flex:1;min-width:90px;background:${bg};color:#fff;border:none;padding:8px 10px;border-radius:4px;cursor:pointer;font-weight:bold;font-size:12px;font-family:monospace;`;
+          b.addEventListener("mouseenter", () => { b.style.background = hoverBg; });
+          b.addEventListener("mouseleave", () => { b.style.background = bg; });
+          return b;
+        };
+
+        const btnNewWin   = makeBtn("🔧 新窗口打开",  "#00c853", "#00e676");
+        const btnScale    = makeBtn("📐 缩放坐标",   "#2962ff", "#3d6cff");
+        const btnLoadAsIs = makeBtn("↩ 原样加载",    "#555",    "#777");
+
+        const close = (val) => {
+          if (overlay.parentNode) overlay.remove();
+          document.removeEventListener("keydown", onKey);
+          resolve(val);
+        };
+        btnNewWin.addEventListener("click",   () => close("newWindow"));
+        btnScale.addEventListener("click",    () => close("scale"));
+        btnLoadAsIs.addEventListener("click", () => close("loadAsIs"));
+        // overlay 点击不关闭（必须显式选）
+
+        // ESC = 原样加载；Enter = 新窗口（默认）
+        const onKey = (e) => {
+          if (e.key === "Escape")      { e.preventDefault(); close("loadAsIs"); }
+          else if (e.key === "Enter")  { e.preventDefault(); close("newWindow"); }
+        };
+        document.addEventListener("keydown", onKey);
+
+        btns.appendChild(btnNewWin);
+        btns.appendChild(btnScale);
+        btns.appendChild(btnLoadAsIs);
+        box.appendChild(title);
+        box.appendChild(desc);
+        box.appendChild(btns);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        // 默认聚焦新窗口按钮
+        setTimeout(() => btnNewWin.focus(), 0);
+      });
+    }
+
+    // ---------- 取坐标（全屏遮罩） ----------
+    function startCapture(xInput) {
+      if (state.rec.active) { alert("请先停止录制"); return; }
+
+      const overlay = document.createElement("div");
+      overlay.style.cssText = "position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.1);z-index:99999998;pointer-events:auto;cursor:crosshair;";
+      document.body.appendChild(overlay);
+
+      const msg = document.createElement("div");
+      msg.textContent = "移动鼠标到目标位置，按 空格键 或 点击 确认坐标（ESC取消）";
+      msg.style.cssText = "position:fixed;top:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#0f0;font-size:18px;padding:10px 20px;border-radius:8px;z-index:99999999;pointer-events:none;font-family:sans-serif;";
+      document.body.appendChild(msg);
+
+      const label = document.createElement("div");
+      label.style.cssText = "position:fixed;background:#000;color:#0f0;font-family:monospace;font-size:18px;padding:4px 12px;border-radius:4px;z-index:99999999;pointer-events:none;border:2px solid #0f0;display:none;box-shadow:0 0 10px rgba(0,255,0,0.5);";
+      document.body.appendChild(label);
+
+      let currentX = 0, currentY = 0;
+      let capturing = true;
+
+      function onMove(e) {
+        currentX = e.clientX; currentY = e.clientY;
+        label.style.display = "block";
+        label.textContent = `🎯 ${Math.round(currentX)}, ${Math.round(currentY)}`;
+        label.style.left = currentX + 15 + "px";
+        label.style.top = currentY + 15 + "px";
+      }
+      overlay.addEventListener("mousemove", onMove);
+
+      function finishCapture() {
+        if (!capturing) return;
+        if (currentX === 0 && currentY === 0) { alert("请移动鼠标到目标位置再确认"); return; }
+        xInput.value = Math.round(currentX);
+        yInput.value = Math.round(currentY);
+        saveUI();
+        cleanup();
+        const innerPanel = document.getElementById(Ids.PANEL)?.firstElementChild;
+        if (innerPanel) {
+          const oldBorder = innerPanel.style.border;
+          innerPanel.style.border = "2px solid #0f0";
+          setTimeout(() => { innerPanel.style.border = oldBorder; }, 400);
+        }
+        if (state.ui.popupWin && !state.ui.popupWin.closed) {
+          state.ui.popupWin.postMessage({ type: "setConfig", data: Loop.getConfig() }, "*");
+        }
+        console.log(`✅ 确认坐标 (${currentX},${currentY})`);
+      }
+      function cancelCapture() { if (!capturing) return; cleanup(); console.log("[取坐标] 已取消"); }
+      function cleanup() {
+        capturing = false;
+        if (overlay.parentNode) overlay.remove();
+        if (msg.parentNode) msg.remove();
+        if (label.parentNode) label.remove();
+        document.removeEventListener("keydown", onKey);
+      }
+      function onKey(e) {
+        if (e.key === " " || e.key === "Space") { e.preventDefault(); e.stopPropagation(); finishCapture(); }
+        else if (e.key === "Escape") { e.preventDefault(); cancelCapture(); }
+      }
+      document.addEventListener("keydown", onKey);
+      overlay.addEventListener("click", function (e) {
+        if (!capturing) return;
+        if (currentX === 0 && currentY === 0) { currentX = e.clientX; currentY = e.clientY; }
+        finishCapture();
+      });
+      setTimeout(() => { if (capturing) { cleanup(); alert("取坐标超时，请重试"); } }, 60000);
+    }
+
+    // ---------- 主入口：挂载面板 + 气泡 + 绑定事件 ----------
+    function mount() {
+      if (!isTop) return;
+      const old = document.getElementById(Ids.PANEL);
+      if (old) old.remove();
+
+      const panel = document.createElement("div");
+      panel.id = Ids.PANEL;
+      panel.innerHTML = PANEL_HTML;
+      panel.style.cssText =
+        "position:fixed;z-index:9999999;top:auto;left:auto;right:auto;bottom:auto;height:auto;width:380px;max-width:420px;box-sizing:border-box;contain:layout;cursor:default;user-select:none;opacity:0;transform:scale(0.95) translateY(8px);transform-origin:bottom right;transition:transform .2s ease, opacity .2s ease;pointer-events:none;display:none;";
+      document.body.appendChild(panel);
+
+      const bubble = document.createElement("div");
+      bubble.id = Ids.BUBBLE;
+      bubble.textContent = "●";
+      bubble.title = "点击器 · 点击展开/隐藏面板";
+      bubble.style.cssText =
+        "position:fixed;width:48px;height:48px;border-radius:50%;background:#00bcd4;color:#fff;display:flex;align-items:center;justify-content:center;font-size:24px;cursor:move;user-select:none;z-index:9999999;box-shadow:0 2px 12px rgba(0,188,212,0.5);border:2px solid rgba(255,255,255,0.3);line-height:1;";
+      document.body.appendChild(bubble);
+      try {
+        if (GM_getValue(sk(Keys.BUBBLE_HID), false)) bubble.style.display = "none";
+      } catch (e) {}
+      state.ui.bubbleHidden = bubble.style.display === "none";
+
+      const panelHandle = panel.querySelector("[data-ac-drag-handle]");
+      if (panelHandle) attachDraggable(panel, panelHandle, Keys.PANEL_POS);
+      attachDraggable(bubble, bubble, "ac_bubble_pos");
+
+      bubble.addEventListener("click", function (e) {
+        if (bubble.__acJustDragged) { bubble.__acJustDragged = false; return; }
+        e.stopPropagation();
+        togglePanel(panel);
+      });
+
+      const xInput = document.getElementById("ac-x");
+      const yInput = document.getElementById("ac-y");
+      const intervalInput = document.getElementById("ac-interval");
+      const useSeqCb = document.getElementById("ac-use-seq");
+      const seqTextarea = document.getElementById("ac-sequence");
+      const startBtn = document.getElementById("ac-start");
+      const stopBtn = document.getElementById("ac-stop");
+      const recordBtn = document.getElementById("ac-record");
+      const captureBtn = document.getElementById("ac-capture");
+      const toggleBtn = document.getElementById("ac-toggle-btn");
+      const closeBtn = document.getElementById("ac-close-btn");
+      const popoutBtn = document.getElementById("ac-popout-btn");
+      const presetNameInput = document.getElementById("ac-preset-name");
+      const presetSaveBtn = document.getElementById("ac-preset-save");
+      const presetSelect = document.getElementById("ac-preset-select");
+      const presetLoadBtn = document.getElementById("ac-preset-load");
+      const presetDeleteBtn = document.getElementById("ac-preset-delete");
+
+      // 折叠
+      let collapsed = GM_getValue(sk(Keys.PANEL_COLL), false);
+      function applyCollapseLocal() { applyCollapse(collapsed); }
+      toggleBtn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        collapsed = !collapsed;
+        GM_setValue(sk(Keys.PANEL_COLL), collapsed);
+        applyCollapseLocal();
+      });
+      applyCollapseLocal();
+
+      closeBtn.addEventListener("click", function (e) { e.stopPropagation(); hidePanel(panel); });
+      popoutBtn.addEventListener("click", function (e) { e.stopPropagation(); Popout.open(); });
+
+      useSeqCb.addEventListener("change", function () { toggleSeqUI(this.checked); saveUI(); });
+      [xInput, yInput, intervalInput, seqTextarea].forEach((el) => {
+        el.addEventListener("change", saveUI);
+        if (el.tagName === "INPUT") el.addEventListener("input", saveUI);
+      });
+
+      startBtn.addEventListener("click", function () { saveUI(); Loop.start(); });
+      stopBtn.addEventListener("click", () => Loop.stop());
+      recordBtn.addEventListener("click", () => Recorder.toggle());
+      captureBtn.addEventListener("click", () => startCapture(xInput));
+
+      // 预设
+      presetSaveBtn.addEventListener("click", () => Storage.savePreset());
+      presetLoadBtn.addEventListener("click", () => Storage.loadPreset());
+      presetDeleteBtn.addEventListener("click", () => {
+        const sel = document.getElementById("ac-preset-select");
+        const name = sel?.value;
+        if (!name) { alert("请选择预设"); return; }
+        if (!confirm(`删除 "${name}" ？`)) return;
+        const presets = Storage.getPresets().filter((p) => p.name !== name);
+        Storage.setPresets(presets);
+        if (Storage.getCurrentPresetName() === name) Storage.setCurrentPresetName("");
+        Storage.refreshPresetList();
+        if (state.ui.popupWin && !state.ui.popupWin.closed) {
+          state.ui.popupWin.postMessage({ type: "presetList", presets: Storage.getPresets(), current: "" }, "*");
+        }
+        alert(`已删除 "${name}"`);
+      });
+      presetSelect.addEventListener("change", function () { presetNameInput.value = this.value; });
+
+      // 软调用入口（给 Clicker/Recorder/Storage 等非 UI 模块无 UI 时容错调用）
+      window.__acBus = {
+        updateUIStatus,
+        toggleSeqUI,
+        saveUI,
+        loadPresetList: () => Storage.refreshPresetList(),
+        showResizeChoice,  // Storage.loadPreset 视口不匹配时调
+      };
+
+      // 首次加载
+      loadUI();
+      Storage.refreshPresetList();
+      console.log("[M6] 顶层 UI 已挂载");
+    }
+
+    return { mount };
+  })();
+
+  // ============================================================
+  // ----- Entry：顶层/iframe 分流 + GM 菜单 + main() -----
+  // ============================================================
+  const Entry = (() => {
+    function registerMenu() {
+      if (!isTop) return;
+      GM_registerMenuCommand("▶ 启动循环", () => Loop.start());
+      GM_registerMenuCommand("⏹ 停止循环", () => Loop.stop());
+      GM_registerMenuCommand("⏺ 开始/停止录制", () => Recorder.toggle());
+      GM_registerMenuCommand("👁 显示/隐藏悬浮球", function () {
+        const b = document.getElementById(Ids.BUBBLE);
+        if (!b) return;
+        const hidden = b.style.display === "none";
+        b.style.display = hidden ? "flex" : "none";
+        state.ui.bubbleHidden = !hidden;
+        try { GM_setValue(sk(Keys.BUBBLE_HID), !hidden); } catch (e) {}
+      });
+      GM_registerMenuCommand("🪟 弹出独立窗口", () => Popout.open());
+      GM_registerMenuCommand("ℹ 状态", function () {
+        const bubble = document.getElementById(Ids.BUBBLE);
+        const panel = document.getElementById(Ids.PANEL);
+        const bubbleHidden = bubble ? bubble.style.display === "none" : true;
+        const panelHidden = !panel || panel.style.display === "none";
+        alert(
+          `状态 (tab ${SESSION_ID.slice(-6)}):\n悬浮球: ${bubbleHidden ? "隐藏" : "显示"}\n面板: ${panelHidden ? "隐藏" : "显示"}\n运行: ${state.run.active}\n录制: ${state.rec.active}\n弹出窗: ${state.ui.popupWin && !state.ui.popupWin.closed ? "已开" : "未开"}`,
+        );
+      });
+    }
+
+    function main() {
+      // 所有帧：先装 Bridge（信任校验 + 路由）
+      Bridge.install();
+      if (isTop) {
+        UI.mount();          // 顶层：挂面板/气泡
+        Storage.refreshPresetList();
+        Entry.registerMenu();
+      } else {
+        // iframe：仅注册监听，UI 由顶层 postMessage 触发
+        console.log("[点击器] 在 iframe 中运行，等待指令");
+        GM_registerMenuCommand("🎬 当前帧录制", function () {
+          try { window.parent.postMessage({ type: "toggleRecording" }, "*"); } catch (e) {}
+        });
+      }
+      console.log("[点击器] 脚本初始化完成");
+    }
+
+    return { main, registerMenu };
+  })();
+
+  // 启动
+  Entry.main();
+
+})();

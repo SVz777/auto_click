@@ -126,6 +126,7 @@
     loadPresetList:  null,
     showResizeChoice: null,   // UI 提供的三按钮弹层：resolve 'newWindow' | 'scale' | 'loadAsIs'
     pushState:        null,   // 推送当前快照到独立弹窗（Recorder/Loop/Storage 变更时调用）
+    getPresets:       null,   // 返回 [{name, sequence, ...}]；执行器 call 指令用
   };
 
   // ---------- 工具：推送状态快照到独立弹窗 ----------
@@ -141,7 +142,7 @@
     // 用 try/catch 避免 Loop/Storage 还未定义时 TDZ 报错。
     let cfg = {};
     try { cfg = Loop.getConfig(); } catch (e) { /* Loop 未定义时 fallback */ }
-    const presets = (typeof getPresets === "function" ? getPresets() : Defaults.presets).map(p => ({ name: p.name }));
+    const presets = (typeof getPresets === "function" ? getPresets() : Defaults.presets);  // 保留 viewport 字段供弹窗标注
     const current = (typeof getCurrentPresetName === "function" ? getCurrentPresetName() : "") || "";
     console.log('[点击器] pushState 发送 sync 到弹窗，seq.len =', (cfg.sequence || "").length, 'useSeq =', cfg.useSequence, 'x =', cfg.x, 'y =', cfg.y, 'presets.len =', presets.length);
     window.__pushStateCount = (window.__pushStateCount || 0) + 1;
@@ -156,6 +157,7 @@
       useSequence:   !!cfg.useSequence,
       presets:       presets,
       currentPreset: current,
+      viewport:      state.recordViewportSize || { w: window.innerWidth, h: window.innerHeight },
       ts:            Date.now(),
     }, "*");
   }
@@ -283,65 +285,191 @@
       return false;
     }
 
-    // ---------- 序列解析 ----------
-    function parseSequence(seqStr) {
-      return seqStr
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l)
-        .map((line) => {
-          const parts = line.split(/\s+/);
-          return { cmd: parts[0].toLowerCase(), arg: parts.slice(1).join(" ") };
-        });
+    // ============================================================
+    // ----- 指令系统：REGISTRY + 执行栈 (MVP: loop / call) -----
+    // 形态：{ cmd, arg, block?: [items] }
+    // ============================================================
+
+    // ---- ctx：执行栈上下文 ----
+    function _makeCtx(presets) {
+      const stack = []; // 栈帧：{ items, idx, loopLeft?, returnIdx? }
+      const ctx = {
+        vars: {},               // 预留：变量作用域（MVP 不实装）
+        presets: presets || [], // call 用
+        cancelled: false,
+        // 当前帧
+        get frame() { return stack[stack.length - 1]; },
+        // 弹出当前帧
+        _pop() { stack.pop(); },
+        // 推入新帧；执行完自动回到调用点
+        _push(items, opts) {
+          if (stack.length >= 16) { throw new Error('[指令] 嵌套超 16 层'); }
+          stack.push({ items, idx: 0, loopLeft: opts && opts.loopLeft, returnIdx: opts && opts.returnIdx });
+        },
+        // 指令里取：当前 idx、压栈、停止
+        curIdx: () => stack[stack.length - 1] ? stack[stack.length - 1].idx : 0,
+        // 闭包变量，避开箭头函数 this 陷阱（严格模式下 this=undefined）
+        stop: () => { ctx.cancelled = true; },
+      };
+      return ctx;
     }
 
-    // ---------- 序列执行 ----------
-    // 替换原裸变量 isRunning/timerId/seqStopper → state.run.{active,timerId,stopper}
+    // ---- REGISTRY ----
+    // handler: { parse?: (lineStr, lineNo)=>item, exec: (item, ctx, env)=>delay }
+    const REGISTRY = new Map();
+    function _reg(name, handler) { REGISTRY.set(name, handler); }
+
+    // ---- 内置：wait ----
+    _reg('wait', {
+      exec(item) { return Math.max(0, parseInt(item.arg) || 100); },
+    });
+
+    // ---- 内置：click ----
+    _reg('click', {
+      exec(item, ctx, env) {
+        const c = item.arg.split(',').map(Number);
+        if (c.length === 2 && !isNaN(c[0]) && !isNaN(c[1])) env.click(c[0], c[1]);
+        else console.warn('[指令] 无效坐标:', item.arg);
+        return 200;
+      },
+    });
+
+    // ---- 内置：loop N … end ----
+    // 解析时识别块；执行时 push 新帧，loopLeft 控次数
+    _reg('loop', {
+      exec(item, ctx) {
+        const n = parseInt(item.arg);
+        if (isNaN(n) || n < 1) { console.warn('[指令] loop 参数非法:', item.arg); return 0; }
+        const caller = ctx.frame;
+        // returnIdx = caller.idx + 1：loop 本条之后的那条
+        ctx._push(item.block, { loopLeft: n, returnIdx: caller.idx + 1 });
+        return 0;
+      },
+    });
+    // ---- 内置：end（仅保留警告，逻辑已搬到 step()）----
+    _reg('end', {
+      exec() { /* no-op: loop 帧收尾在 step() 统一处理 */ },
+    });
+
+    // ---- 内置：call presetName ----
+    _reg('call', {
+      exec(item, ctx) {
+        const name = (item.arg || '').trim();
+        const p = ctx.presets.find(x => x.name === name);
+        if (!p) { console.warn('[指令] call 找不到预设:', name); return 0; }
+        // 递归解析目标预设 → 压栈
+        const items = parseSequence(p.sequence || '');
+        const caller = ctx.frame;
+        // returnIdx = caller.idx + 1：call 本条之后的那条
+        ctx._push(items, { returnIdx: caller.idx + 1 });
+        return 0;
+      },
+    });
+
+    // ---- 解析（两阶段）----
+    // 输出：嵌套结构 [item, ...]，item 可含 block: [items]
+    function parseSequence(seqStr) {
+      const lines = seqStr.split('\n');
+      const root = _parseBlock(lines, 0, lines.length);
+      return root;
+    }
+    function _parseBlock(lines, from, to) {
+      const out = [];
+      let i = from;
+      while (i < to) {
+        const raw = (lines[i] || '').trim();
+        if (!raw || raw.startsWith('#') || raw.startsWith('//')) { i++; continue; } // 注释
+        const parts = raw.split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+        const arg = parts.slice(1).join(' ');
+
+        if (cmd === 'loop') {
+          // 找配对 end
+          let depth = 1, j = i + 1;
+          while (j < to && depth > 0) {
+            const c = (lines[j] || '').trim().split(/\s+/)[0];
+            if (c === 'loop') depth++;
+            else if (c === 'end') depth--;
+            if (depth === 0) break;
+            j++;
+          }
+          if (depth !== 0) { console.warn('[指令] loop 缺 end，行', i + 1); i++; continue; }
+          out.push({ cmd: 'loop', arg, block: _parseBlock(lines, i + 1, j) });
+          i = j + 1;
+        } else if (cmd === 'end') {
+          console.warn('[指令] 多余 end，行', i + 1); i++;
+        } else {
+          out.push({ cmd, arg }); i++;
+        }
+      }
+      return out;
+    }
+
+    // ---- 执行器：栈帧驱动 ----
     function executeSequence(seqStr, loop = false) {
       const actions = parseSequence(seqStr);
       if (!actions.length) return null;
-
-      // 上一次未停干净则先收尾
       if (state.run.stopper) state.run.stopper();
 
+      // 注入 presets（从 bus 拿，没有就给空）
+      const presets = (window.__acBus && typeof window.__acBus.getPresets === 'function')
+        ? window.__acBus.getPresets() : [];
+
+      const ctx = _makeCtx(presets);
+      // 顶层 frame：若 loop=true 则包成"无限 loop"
+      if (loop) ctx._push(actions, { loopLeft: Infinity, returnIdx: 0 });
+      else ctx._push(actions, {});
+
       state.run.active = true;
-      let idx = 0;
-      let cancelled = false;
 
       function step() {
-        if (cancelled || idx >= actions.length) {
-          if (loop && !cancelled) { idx = 0; state.run.timerId = setTimeout(step, 100); }
-          else { state.run.active = false; }
-          return;
-        }
-        const act = actions[idx];
-        let delay = 300;
-        try {
-          if (act.cmd === "wait") {
-            delay = parseInt(act.arg) || 100;
-          } else if (act.cmd === "click") {
-            const coords = act.arg.split(",").map(Number);
-            if (coords.length === 2 && !isNaN(coords[0]) && !isNaN(coords[1])) {
-              clickAtTopCoords(coords[0], coords[1]);
-            } else {
-              console.warn("无效坐标:", act.arg);
-            }
-            delay = 200;
-          } else {
-            console.warn("未知命令:", act.cmd);
+        if (ctx.cancelled) { _finish(); return; }
+        const f = ctx.frame;
+        if (!f) { _finish(); return; }
+        // 帧自然结束：处理 loop 续跑 / 弹栈 / 顶层本轮结束
+        if (f.idx >= f.items.length) {
+          // 顶层 loop 语义（包成 Infinity 那一帧）
+          if (f.loopLeft === Infinity) { f.idx = 0; state.run.timerId = setTimeout(step, 100); return; }
+          // loop 子帧：loopLeft-- 后决定续跑 / 弹栈
+          if (typeof f.loopLeft === 'number' && f.loopLeft !== Infinity) {
+            f.loopLeft--;
+            if (f.loopLeft > 0) { f.idx = 0; state.run.timerId = setTimeout(step, 0); return; }
+            // 结束：弹栈，调回 caller 的 returnIdx
+            const ret = f.returnIdx; ctx._pop();
+            if (ctx.frame) ctx.frame.idx = ret;
+            state.run.timerId = setTimeout(step, 0); return;
           }
-        } catch (e) {
-          console.error(e);
-          delay = 500;
+          // 普通 call 子帧：弹栈回 caller
+          if (f.returnIdx !== undefined) {
+            const ret = f.returnIdx; ctx._pop();
+            if (ctx.frame) ctx.frame.idx = ret;
+            state.run.timerId = setTimeout(step, 0); return;
+          }
+          _finish(); return;
         }
-        idx++;
+        const act = f.items[f.idx];
+        const h = REGISTRY.get(act.cmd);
+        let delay = 200;
+        try {
+          if (h) delay = h.exec(act, ctx, { click: clickAtTopCoords }) || delay;
+          else { console.warn('[指令] 未知命令:', act.cmd); f.idx++; }
+        } catch (e) { console.error('[指令] 执行异常', e); f.idx++; delay = 500; }
+        // loop/call 会改写 frame，自身管 idx；普通指令这里自增
+        if (ctx.frame && ctx.frame === f && !act.block) f.idx++;
+        if (ctx.cancelled) { _finish(); return; }
         state.run.timerId = setTimeout(step, delay);
       }
-      state.run.timerId = setTimeout(step, 100);
 
-      // 返回 stopper：调用即停
+      function _finish() {
+        state.run.active = false;
+        state.run.timerId = null;
+      }
+
+      // 启动立即跑第一条（不需要 100ms 前置 wait）
+      state.run.timerId = setTimeout(step, 0);
+
       return (state.run.stopper = () => {
-        cancelled = true;
+        ctx.stop();
         if (state.run.timerId) clearTimeout(state.run.timerId);
         state.run.timerId = null;
         state.run.active = false;
@@ -363,6 +491,16 @@
   // ============================================================
   // 依赖：state.rec / state.iframeRecordHandler / M1.directClick
   // 不依赖：UI（DOM 操作通过 Ids 常量取元素，UI 模块未挂载时直接 return）
+
+  // 幂等闸：油猴同上下文重注入 / 多实例会重复造出 Recorder.start/stop，
+  // 状态被重复修改、弹窗双弹。用“第个 Recorder 胜出 + 后续 return”兜底。
+  if (window.__acRecorderSentinel) {
+    // 只留个空壳供依赖取，同名函数都走 no-op
+    const _noop = () => {};
+    return { start: _noop, stop: _noop, toggle: _noop, handleRecordFromIframe: _noop, isRecording: () => false };
+  }
+  window.__acRecorderSentinel = true;
+
   const Recorder = (() => {
     // ---------- 顶层 click 处理器（同源点击） ----------
     function _topClickHandler(e) {
@@ -506,6 +644,8 @@
     // ---------- 停止录制 + 生成序列 ----------
     function stop() {
       if (!state.rec.active) return;
+      const _hadLocalActions = state.rec.actions.length > 0; // 区分顶层录到 vs 同 context 被动广播来的空
+
       state.rec.active = false;
       GM_setValue(sk(Keys.REC), false); // 按 tab 隔离
 
@@ -531,9 +671,9 @@
         }
       }
 
-      // 空录制
-      if (!state.rec.actions.length) {
-        alert("没有录制到任何操作");
+      // 空录制：只有顶层才弹提示，iframe 纯转发不弹
+      if (!_hadLocalActions) {
+        if (isTop) alert("没有录制到任何操作");
         if (__acBus.pushState) __acBus.pushState();
         return;
       }
@@ -574,7 +714,8 @@
       }
 
       console.log("⏹ 录制结束，序列已生成");
-      alert(`录制完成，共 ${state.rec.actions.length} 个点击`);
+      // alert 只在顶层弹：iframe 纯转发不弹，避免双弹
+      if (isTop) alert(`录制完成，共 ${state.rec.actions.length} 个点击`);
       // 推一份完整快照（包含最新序列 + 状态）
       if (__acBus.pushState) __acBus.pushState();
     }
@@ -724,22 +865,108 @@
       if (!isTop) return;
       const sel = document.getElementById("ac-preset-select");
       if (!sel) return;
+      const curVp = state.recordViewportSize || (typeof recordViewport === 'function' ? null : null);
+      // 当前视口：录过用录制的，没录用当前 window
+      const nowW = window.innerWidth, nowH = window.innerHeight;
+      const cw = curVp ? curVp.w : nowW, ch = curVp ? curVp.h : nowH;
       sel.innerHTML = '<option value="">-- 选择预设 --</option>';
       getPresets().forEach((p) => {
         const opt = document.createElement("option");
         opt.value = p.name;
-        opt.textContent = p.name;
+        let label = p.name;
+        if (p.viewport && p.viewport.w && p.viewport.h) {
+          const same = (p.viewport.w === cw && p.viewport.h === ch);
+          label += same ? ' - ' + p.viewport.w + 'x' + p.viewport.h
+                        : ' ⚠ ' + p.viewport.w + 'x' + p.viewport.h;
+        }
+        opt.textContent = label;
+        opt.dataset.viewport = p.viewport ? (p.viewport.w + 'x' + p.viewport.h) : '';
         sel.appendChild(opt);
       });
       const cur = getCurrentPresetName();
       if (cur && getPresets().some((p) => p.name === cur)) sel.value = cur;
       else sel.value = "";
+      // 同步更新"当前视口"提示
+      const hint = document.getElementById("ac-preset-hint");
+      if (hint) hint.textContent = "当前视口: " + cw + "x" + ch + (curVp ? "" : " (未录制，以实时尺寸为准)");
+    }
+
+    // ---------- 导出预设 ----------
+    function exportPresets() {
+      const data = {
+        version: 1,
+        host: HOST_KEY,
+        exportedAt: Date.now(),
+        exportedAtISO: new Date().toISOString(),
+        presets: getPresets(),
+      };
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const ts = new Date(data.exportedAt);
+      const pad = n => String(n).padStart(2, '0');
+      const stamp = ts.getFullYear() + pad(ts.getMonth()+1) + pad(ts.getDate());
+      a.href = url;
+      a.download = `autoclick-presets-${HOST_KEY.replace(/[^a-z0-9.-]/gi,'_')}-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 100);
+      return getPresets().length;
+    }
+
+    // ---------- 导入预设 ----------
+    // 策略：仅导入当前 host；重名逐项 confirm（覆盖/重命名/跳过）；解析失败整体回滚
+    function importPresets(file) {
+      const reader = new FileReader();
+      reader.onerror = () => alert("❌ 读取文件失败");
+      reader.onload = (e) => {
+        let doc;
+        try { doc = JSON.parse(e.target.result); }
+        catch (err) { alert("❌ JSON 解析失败: " + err.message); return; }
+        if (!doc || !Array.isArray(doc.presets)) { alert("❌ 文件格式无效：缺少 presets 数组"); return; }
+        if (doc.host && doc.host !== HOST_KEY) {
+          alert(`❌ 文件 host=${doc.host}，当前 host=${HOST_KEY}\n仅导入当前 host 的预设。`);
+          return;
+        }
+        // 逐项校验
+        const incoming = [];
+        const errors = [];
+        doc.presets.forEach((p, i) => {
+          if (!p || typeof p.name !== 'string' || !p.name.trim()) errors.push(`第 ${i+1} 条：name 缺失`);
+          else if (typeof p.sequence !== 'string') errors.push(`第 ${i+1} 条 (${p.name})：sequence 必须是字符串`);
+          else if (p.viewport && (typeof p.viewport.w !== 'number' || typeof p.viewport.h !== 'number'))
+            errors.push(`第 ${i+1} 条 (${p.name})：viewport.w/h 必须是数字`);
+          else incoming.push(p);
+        });
+        if (errors.length) { alert("❌ 校验失败：\n" + errors.join("\n")); return; }
+        // 逐项 confirm 重名
+        const existing = getPresets();
+        const final = existing.slice();
+        const renamed = [];
+        let overwritten = 0, renamedCount = 0, skipped = 0;
+        incoming.forEach((p) => {
+          const idx = final.findIndex(x => x.name === p.name);
+          if (idx === -1) { final.push(p); return; }
+          const choice = confirm(`预设 "${p.name}" 已存在：\n确定 = 覆盖；取消 = 跳过\n（取消后输入新名字可重命名）`);
+          if (choice) { final[idx] = p; overwritten++; return; }
+          const newName = prompt(`为 "${p.name}" 起一个新名字（留空取消导入）：`, p.name + '_2');
+          if (newName === null || newName.trim() === '') { skipped++; return; }
+          const clean = newName.trim();
+          if (final.some(x => x.name === clean)) { alert(`"${clean}" 也存在，跳过该条`); skipped++; return; }
+          final.push({ ...p, name: clean });
+          renamedCount++;
+        });
+        setPresets(final);
+        refreshPresetList();
+        alert(`✅ 导入完成\n新增 ${incoming.length - overwritten - renamedCount - skipped} / 覆盖 ${overwritten} / 重命名 ${renamedCount} / 跳过 ${skipped}`);
+      };
+      reader.readAsText(file, 'utf-8');
     }
 
     return {
       getPresets, setPresets, getCurrentPresetName, setCurrentPresetName,
       scaleSequenceInText, recordViewport,
-      savePreset, loadPreset, refreshPresetList,
+      savePreset, loadPreset, refreshPresetList, exportPresets, importPresets,
     };
   })();
 
@@ -829,7 +1056,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
 <div><label><input type="checkbox" id="useSeq"> 序列模式</label></div>
 <div id="seqRow" style="display:none;"><textarea id="sequence" rows="4" style="width:100%;"></textarea></div>
 <div><input id="presetName" placeholder="预设名"> <button id="savePreset" style="background:#4caf50;color:#fff;">保存</button></div>
-<div><select id="presetSelect"></select> <button id="loadPreset" style="background:#2196f3;color:#fff;">加载</button> <button id="delPreset" style="background:#f44336;color:#fff;">删除</button></div>
+<div><select id="presetSelect"></select> <button id="loadPreset" style="background:#2196f3;color:#fff;">加载</button> <button id="delPreset" style="background:#f44336;color:#fff;">删除</button> <button id="exportPreset" style="background:#9c27b0;color:#fff;">📤导出</button> <button id="importPreset" style="background:#ff9800;color:#fff;">📥导入</button><input type="file" id="importFile" accept="application/json,.json" style="display:none;"></div>
+<div style="font-size:10px;color:#666;" id="popupPresetHint">视口: -</div>
 <div><button id="startBtn" style="background:#00c853;color:#fff;">▶ 启动</button> <button id="stopBtn" style="background:#d50000;color:#fff;">⏹ 停止</button> <button id="recordBtn" style="background:#d50000;color:#fff;">⏺ 录制</button> <button id="captureBtn" style="background:#2962ff;color:#fff;">🎯 取坐标</button></div>
 <div><button id="closeBtn" style="background:#555;color:#fff;">× 关闭</button></div>
 </div>
@@ -869,14 +1097,29 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
             if (useSeqCb.checked !== s.useSequence) useSeqCb.checked = s.useSequence;
             toggleSeq(s.useSequence);
         }
-        // 4. 预设列表与当前选中
+        // 4. 预设列表与当前选中（标注 viewport，不一致加 ⚠）
+        const cw = (s.viewport && s.viewport.w) || 0, ch = (s.viewport && s.viewport.h) || 0;
         if (Array.isArray(s.presets)) {
             presetSelect.innerHTML = '<option value="">-- 选择预设 --</option>';
-            s.presets.forEach(p => { const opt = document.createElement('option'); opt.value = p.name; opt.textContent = p.name; presetSelect.appendChild(opt); });
+            s.presets.forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p.name;
+                let label = p.name;
+                if (p.viewport && p.viewport.w && p.viewport.h) {
+                    const same = cw && (p.viewport.w === cw && p.viewport.h === ch);
+                    label += same ? ' - ' + p.viewport.w + 'x' + p.viewport.h
+                                  : ' ⚠ ' + p.viewport.w + 'x' + p.viewport.h;
+                }
+                opt.textContent = label;
+                presetSelect.appendChild(opt);
+            });
             if (s.currentPreset) presetSelect.value = s.currentPreset;
         } else if (s.currentPreset) {
             presetSelect.value = s.currentPreset;
         }
+        // 视口提示
+        const hint = document.getElementById('popupPresetHint');
+        if (hint && cw) hint.textContent = '顶层视口: ' + cw + 'x' + ch;
     }
 
     window.addEventListener('message', function(e) {
@@ -915,6 +1158,29 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     });
     loadPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } sendMsg('loadPreset', name); });
     delPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } if (confirm('删除 "' + name + '" ？')) sendMsg('deletePreset', name); });
+    // 导出/导入（popup 直接走顶层 bus）
+    const exportBtn = $('exportPreset'), importBtn = $('importPreset'), importFile = $('importFile');
+    if (exportBtn) exportBtn.addEventListener('click', () => {
+      if (window.opener && window.opener.__acBus && window.opener.__acBus.exportPresets) {
+        const n = window.opener.__acBus.exportPresets();
+        console.log('[弹窗] 导出预设', n, '条');
+      } else {
+        alert('顶层不可达，无法导出');
+      }
+    });
+    if (importBtn && importFile) {
+      importBtn.addEventListener('click', () => importFile.click());
+      importFile.addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        if (window.opener && window.opener.__acBus && window.opener.__acBus.importPresets) {
+          window.opener.__acBus.importPresets(f);
+        } else {
+          alert('顶层不可达，无法导入');
+        }
+        importFile.value = '';
+      });
+    }
 
     // 刚打开时主动问顶层要一份快照
     setTimeout(() => {
@@ -922,6 +1188,12 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       window.__popupDiag.msgSent++;
       sendMsg('requestSync');
     }, 100);
+    // 窗口尺寸变化 → 重新请求同步（顶层会带回最新 viewport，popup 选项标注自动更新）
+    let _vpResizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(_vpResizeTimer);
+      _vpResizeTimer = setTimeout(() => { sendMsg('requestSync'); }, 150);
+    });
     window.addEventListener('beforeunload', () => sendMsg('popupClosed'));
     console.log('[弹出窗口] 已加载');
 })();
@@ -1221,7 +1493,11 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
                         </select>
                         <button id="ac-preset-load" style="background:#2196f3;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📂 加载</button>
                         <button id="ac-preset-delete" style="background:#f44336;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">🗑 删除</button>
+                        <button id="ac-preset-export" style="background:#9c27b0;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📤 导出</button>
+                        <button id="ac-preset-import" style="background:#ff9800;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📥 导入</button>
+                        <input type="file" id="ac-preset-file" accept="application/json,.json" style="display:none;">
                     </div>
+                    <div style="margin-top:2px;font-size:10px;color:#888;" id="ac-preset-hint">当前视口: -</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;border-top:1px solid #333;padding-top:8px;">
                     <button id="ac-start" style="background:#00c853;color:#fff;border:none;padding:4px 14px;border-radius:4px;cursor:pointer;font-weight:bold;">▶ 启动</button>
@@ -1644,6 +1920,23 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       // 预设
       presetSaveBtn.addEventListener("click", () => Storage.savePreset());
       presetLoadBtn.addEventListener("click", () => Storage.loadPreset());
+      // 导出/导入
+      const exportBtn = document.getElementById("ac-preset-export");
+      const importBtn = document.getElementById("ac-preset-import");
+      const importFile = document.getElementById("ac-preset-file");
+      if (exportBtn) exportBtn.addEventListener("click", () => {
+        const n = Storage.exportPresets();
+        console.log("[预设] 导出", n, "条");
+      });
+      if (importBtn && importFile) {
+        importBtn.addEventListener("click", () => importFile.click());
+        importFile.addEventListener("change", (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          Storage.importPresets(f);
+          importFile.value = ""; // 同名文件可重复导入
+        });
+      }
       presetDeleteBtn.addEventListener("click", () => {
         const sel = document.getElementById("ac-preset-select");
         const name = sel?.value;
@@ -1659,6 +1952,16 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       });
       presetSelect.addEventListener("change", function () { presetNameInput.value = this.value; });
 
+      // 窗口尺寸变化 → 重渲选项（标注 ⚠/同步）+ 同步给 popup
+      let _vpResizeTimer = null;
+      window.addEventListener("resize", function () {
+        clearTimeout(_vpResizeTimer);
+        _vpResizeTimer = setTimeout(() => {
+          Storage.refreshPresetList();
+          if (__acBus.pushState) __acBus.pushState();
+        }, 120); // 防抖：连续 resize 不爆刷
+      });
+
       // 软调用入口（给 Clicker/Recorder/Storage 等非 UI 模块无 UI 时容错调用）
       window.__acBus = {
         updateUIStatus,
@@ -1668,6 +1971,9 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         showResizeChoice,  // Storage.loadPreset 视口不匹配时调
         // 保留第一区 pushState 引用（UI.mount 会覆盖 window.__acBus，必须带上）
         pushState:        __acBus.pushState,
+        getPresets:       () => Storage.getPresets(), // Clicker.call 指令用：返回 [{name, sequence, viewport, ...}]
+        exportPresets:    () => Storage.exportPresets(), // 弹窗触发导出
+        importPresets:    (file) => Storage.importPresets(file), // 弹窗触发导入
       };
 
       // 首次加载

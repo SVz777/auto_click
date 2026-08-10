@@ -125,7 +125,41 @@
     saveUI:          null,
     loadPresetList:  null,
     showResizeChoice: null,   // UI 提供的三按钮弹层：resolve 'newWindow' | 'scale' | 'loadAsIs'
+    pushState:        null,   // 推送当前快照到独立弹窗（Recorder/Loop/Storage 变更时调用）
   };
+
+  // ---------- 工具：推送状态快照到独立弹窗 ----------
+  // 所有跨窗口状态变更只调这一条：弹窗侧只接收 sync 消息调 applyState。
+  // 顺序不能换：必须先有 state 存在、Storage 底层已赋值，弹窗则能随时随时来推。
+  function pushState() {
+    const w = state.ui.popupWin;
+    if (!w || w.closed) {
+      console.log('[点击器] pushState 跳过：popupWin =', w, 'closed =', w ? w.closed : 'N/A');
+      return;
+    }
+    // 以 Loop.getConfig() 为权威快照源（顶层所有 UI 输入都从这里读）。
+    // 用 try/catch 避免 Loop/Storage 还未定义时 TDZ 报错。
+    let cfg = {};
+    try { cfg = Loop.getConfig(); } catch (e) { /* Loop 未定义时 fallback */ }
+    const presets = (typeof getPresets === "function" ? getPresets() : Defaults.presets).map(p => ({ name: p.name }));
+    const current = (typeof getCurrentPresetName === "function" ? getCurrentPresetName() : "") || "";
+    console.log('[点击器] pushState 发送 sync 到弹窗，seq.len =', (cfg.sequence || "").length, 'useSeq =', cfg.useSequence, 'x =', cfg.x, 'y =', cfg.y, 'presets.len =', presets.length);
+    window.__pushStateCount = (window.__pushStateCount || 0) + 1;
+    w.postMessage({
+      type:   "sync",
+      running:       state.run.active,
+      recording:     state.rec.active,
+      x:             cfg.x,
+      y:             cfg.y,
+      interval:      cfg.interval,
+      sequence:      cfg.sequence || "",
+      useSequence:   !!cfg.useSequence,
+      presets:       presets,
+      currentPreset: current,
+      ts:            Date.now(),
+    }, "*");
+  }
+  __acBus.pushState = pushState;
 
   // =====================================================================
   // 第二区：函数定义（按职责分块）
@@ -465,10 +499,8 @@
       }
 
       console.log("🔴 录制开始");
-      // 通知独立窗口
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "statusUpdate", recording: true, running: state.run.active }, "*");
-      }
+      // 通知独立窗口（推一份完整快照）
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     // ---------- 停止录制 + 生成序列 ----------
@@ -502,9 +534,7 @@
       // 空录制
       if (!state.rec.actions.length) {
         alert("没有录制到任何操作");
-        if (state.ui.popupWin && !state.ui.popupWin.closed) {
-          state.ui.popupWin.postMessage({ type: "statusUpdate", recording: false, running: state.run.active }, "*");
-        }
+        if (__acBus.pushState) __acBus.pushState();
         return;
       }
 
@@ -545,10 +575,8 @@
 
       console.log("⏹ 录制结束，序列已生成");
       alert(`录制完成，共 ${state.rec.actions.length} 个点击`);
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "statusUpdate", recording: false, running: state.run.active }, "*");
-        state.ui.popupWin.postMessage({ type: "setSequence", sequence: seq.trim() }, "*");
-      }
+      // 推一份完整快照（包含最新序列 + 状态）
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     function toggle() {
@@ -622,11 +650,8 @@
       setCurrentPresetName(name);
       if (__acBus.loadPresetList) __acBus.loadPresetList();
       alert(`预设 "${name}" 已保存`);
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage(
-          { type: "presetList", presets: getPresets(), current: name }, "*",
-        );
-      }
+      // 同步预设列表到弹窗
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     // ---------- 加载预设（含视口缩放提示） ----------
@@ -690,10 +715,8 @@
       setCurrentPresetName(name);
       if (__acBus.loadPresetList) __acBus.loadPresetList();
       if (__acBus.saveUI) __acBus.saveUI();
-      // 同步序列到独立窗口
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "setSequence", sequence }, "*");
-      }
+      // 同步序列 + 预设列表到独立窗口
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     // ---------- 刷新预设下拉（UI 模块挂载后调用） ----------
@@ -756,10 +779,8 @@
       GM_setValue(sk(Keys.ENABLED), true);
       if (isTop && __acBus.updateUIStatus) __acBus.updateUIStatus();
       console.log(cfg.useSequence ? "[序列循环] 已启动" : `[单点循环] (${cfg.x},${cfg.y}) 间隔 ${cfg.interval}ms`);
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "statusUpdate", running: true, recording: state.rec.active }, "*");
-        state.ui.popupWin.postMessage({ type: "setSequence", sequence: cfg.sequence || "" }, "*");
-      }
+      // 推一份完整快照（running=true + 当前 sequence）
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     // ---------- 停止循环 ----------
@@ -772,9 +793,8 @@
       // 顺手停录制（保留原行为：stopLoop 隐含 stopRecording）
       if (state.rec.active) Recorder.stop();
       console.log("[循环] 已停止");
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "statusUpdate", running: false, recording: state.rec.active }, "*");
-      }
+      // 推一份完整快照（running=false）
+      if (__acBus.pushState) __acBus.pushState();
     }
 
     function toggle() {
@@ -826,32 +846,48 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
 
     function sendMsg(type, data) { if (window.opener && !window.opener.closed) window.opener.postMessage({ type, data }, '*'); }
 
+    // 诊断：弹窗启动时输出 opener 状态 + 接收同步消息计数
+    window.__popupDiag = { openerExists: !!window.opener, msgReceived: 0, msgSent: 0 };
+    console.log('[弹出窗口] 启动诊断：opener =', window.opener, 'closed =', window.opener ? window.opener.closed : 'N/A');
+
+    // ---------- 状态快照接收：唯一入口 applyState(s) ----------
+    // 顶层任一状态变更 → pushState() → sync 消息 → 弹窗调本函数
+    function applyState(s) {
+        if (!s) return;
+        // 1. 运行/录制/停止三态
+        if (s.recording) { status.textContent = '● 录制中'; status.style.color = '#ff9800'; recordBtn.textContent = '⏹ 停止录制'; recordBtn.style.background = '#ff9800'; }
+        else if (s.running) { status.textContent = '● 运行中'; status.style.color = '#00c853'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
+        else { status.textContent = '● 停止'; status.style.color = '#ff0'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
+        startBtn.disabled = !!s.running; stopBtn.disabled = !s.running;
+        // 2. X/Y/interval
+        if (typeof s.x === 'number') xInp.value = s.x;
+        if (typeof s.y === 'number') yInp.value = s.y;
+        if (typeof s.interval === 'number') intervalInp.value = s.interval;
+        // 3. 序列内容 + 序列模式勾选
+        if (typeof s.sequence === 'string') seqText.value = s.sequence;
+        if (typeof s.useSequence === 'boolean') {
+            if (useSeqCb.checked !== s.useSequence) useSeqCb.checked = s.useSequence;
+            toggleSeq(s.useSequence);
+        }
+        // 4. 预设列表与当前选中
+        if (Array.isArray(s.presets)) {
+            presetSelect.innerHTML = '<option value="">-- 选择预设 --</option>';
+            s.presets.forEach(p => { const opt = document.createElement('option'); opt.value = p.name; opt.textContent = p.name; presetSelect.appendChild(opt); });
+            if (s.currentPreset) presetSelect.value = s.currentPreset;
+        } else if (s.currentPreset) {
+            presetSelect.value = s.currentPreset;
+        }
+    }
+
     window.addEventListener('message', function(e) {
         const msg = e.data;
         if (!msg || !msg.type) return;
-        switch(msg.type) {
-            case 'setConfig':
-                xInp.value = msg.data.x || 500;
-                yInp.value = msg.data.y || 300;
-                intervalInp.value = msg.data.interval || 1000;
-                useSeqCb.checked = msg.data.useSequence || false;
-                seqText.value = msg.data.sequence || '';
-                toggleSeq(useSeqCb.checked);
-                break;
-            case 'statusUpdate':
-                if (msg.recording) { status.textContent = '● 录制中'; status.style.color = '#ff9800'; recordBtn.textContent = '⏹ 停止录制'; recordBtn.style.background = '#ff9800'; }
-                else if (msg.running) { status.textContent = '● 运行中'; status.style.color = '#00c853'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
-                else { status.textContent = '● 停止'; status.style.color = '#ff0'; recordBtn.textContent = '⏺ 录制'; recordBtn.style.background = '#d50000'; }
-                startBtn.disabled = msg.running; stopBtn.disabled = !msg.running;
-                break;
-            case 'setSequence': seqText.value = msg.sequence; break;
-            case 'presetList':
-                const sel = presetSelect;
-                sel.innerHTML = '<option value="">-- 选择预设 --</option>';
-                msg.presets.forEach(p => { const opt = document.createElement('option'); opt.value = p.name; opt.textContent = p.name; sel.appendChild(opt); });
-                if (msg.current) sel.value = msg.current;
-                break;
+        window.__popupDiag.msgReceived++;
+        // 展开对象详情（而不是折叠显示 "Object"）
+        if (window.__popupDiag.msgReceived <= 5 || window.__popupDiag.msgReceived % 10 === 0) {
+          console.log('[弹出窗口] 收消息 #' + window.__popupDiag.msgReceived + ' type=' + msg.type + ' sequence.len=' + (msg.sequence ? msg.sequence.length : 'NONE') + ' x=' + msg.x + ' y=' + msg.y + ' useSeq=' + msg.useSequence + ' running=' + msg.running + ' recording=' + msg.recording + ' presets.len=' + (Array.isArray(msg.presets) ? msg.presets.length : 'NONE'));
         }
+        if (msg.type === 'sync') { try { applyState(msg); console.log('[弹出窗口] applyState 执行成功，seqText.value.len=' + seqText.value.length); } catch (e) { console.error('[弹出窗口] applyState 抛出', e); } }
     });
 
     function toggleSeq(show) { seqRow.style.display = show ? 'block' : 'none'; }
@@ -861,7 +897,9 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         return { x: parseInt(xInp.value)||0, y: parseInt(yInp.value)||0, interval: parseInt(intervalInp.value)||1000, useSequence: useSeqCb.checked, sequence: seqText.value };
     }
 
-    [xInp, yInp, intervalInp, seqText].forEach(el => el.addEventListener('change', () => sendMsg('saveConfig', getUIValues())));
+    [xInp, yInp, intervalInp].forEach(el => el.addEventListener('change', () => sendMsg('saveConfig', getUIValues())));
+    // textarea 单独用 input 事件（change 在 textarea 只在失焦时触发，体感严重不同步）
+    seqText.addEventListener('input', () => sendMsg('saveConfig', getUIValues()));
     startBtn.addEventListener('click', () => sendMsg('start'));
     stopBtn.addEventListener('click', () => sendMsg('stop'));
     recordBtn.addEventListener('click', () => sendMsg('toggleRecording'));
@@ -878,7 +916,12 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     loadPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } sendMsg('loadPreset', name); });
     delPresetBtn.addEventListener('click', function() { const name = presetSelect.value; if (!name) { alert('请选择'); return; } if (confirm('删除 "' + name + '" ？')) sendMsg('deletePreset', name); });
 
-    setTimeout(() => { sendMsg('getConfig'); sendMsg('getStatus'); sendMsg('getPresetList'); }, 100);
+    // 刚打开时主动问顶层要一份快照
+    setTimeout(() => {
+      console.log('[弹出窗口] 发送 requestSync: opener =', window.opener);
+      window.__popupDiag.msgSent++;
+      sendMsg('requestSync');
+    }, 100);
     window.addEventListener('beforeunload', () => sendMsg('popupClosed'));
     console.log('[弹出窗口] 已加载');
 })();
@@ -954,6 +997,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         if (e.source === window) return true;
         if (e.source === window.parent) return true;
         if (e.source === window.top) return true;
+        // 独立弹窗（window.open 出来）：e.source 是 popupWin 句柄、e.origin 是 "null" 字符串
+        if (state.ui.popupWin && e.source === state.ui.popupWin) return true;
         if (e.origin && new URL(e.origin).origin === location.origin) return true;
         // 跨域：iframe 内放行；顶层除两个携带合法 sessionId 的消息外不放行
         if (!isTop) return true;
@@ -1039,29 +1084,6 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       alert("已接收到 iframe 录制的序列");
     }
 
-    // ---------- 顶层响应弹窗的查询 ----------
-    function _onGetConfig(e) {
-      if (!isTop || !e.source || e.source === window) return;
-      const cfg = Loop.getConfig();
-      e.source.postMessage({ type: "setConfig", data: cfg }, "*");
-    }
-    function _onGetStatus(e) {
-      if (!isTop || !e.source || e.source === window) return;
-      e.source.postMessage({
-        type: "statusUpdate",
-        running: state.run.active,
-        recording: state.rec.active,
-      }, "*");
-    }
-    function _onGetPresetList(e) {
-      if (!isTop || !e.source || e.source === window) return;
-      e.source.postMessage({
-        type: "presetList",
-        presets: Storage.getPresets(),
-        current: Storage.getCurrentPresetName(),
-      }, "*");
-    }
-
     // ---------- 顶层接收弹窗的配置写入 ----------
     function _onSaveConfig(data) {
       if (!isTop || !data || !data.data) return;
@@ -1071,6 +1093,21 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       GM_setValue(sk(Keys.INTERVAL), d.interval);
       GM_setValue(sk(Keys.USE_SEQ), d.useSequence);
       GM_setValue(sk(Keys.SEQ_STR), d.sequence);
+      // 同步主面板 DOM（弹窗改完主面板要可见）
+      const xEl = document.getElementById("ac-x");
+      if (xEl && typeof d.x === "number") xEl.value = d.x;
+      const yEl = document.getElementById("ac-y");
+      if (yEl && typeof d.y === "number") yEl.value = d.y;
+      const iEl = document.getElementById("ac-interval");
+      if (iEl && typeof d.interval === "number") iEl.value = d.interval;
+      const seqEl = document.getElementById("ac-sequence");
+      if (seqEl && typeof d.sequence === "string") seqEl.value = d.sequence;
+      const useEl = document.getElementById("ac-use-seq");
+      if (useEl && typeof d.useSequence === "boolean") {
+        if (useEl.checked !== d.useSequence) useEl.checked = d.useSequence;
+        if (__acBus.toggleSeqUI) __acBus.toggleSeqUI(d.useSequence);
+      }
+      // 不调 pushState：弹窗已知道自己刚发出去的值，回环会打断光标位置
     }
 
     // ---------- 顶层：start/stop/toggleRecording/captureCoordinate 转发 ----------
@@ -1105,9 +1142,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       Storage.setPresets(presets);
       if (Storage.getCurrentPresetName() === name) Storage.setCurrentPresetName("");
       if (__acBus.loadPresetList) __acBus.loadPresetList();
-      if (state.ui.popupWin && !state.ui.popupWin.closed) {
-        state.ui.popupWin.postMessage({ type: "presetList", presets: Storage.getPresets(), current: "" }, "*");
-      }
+      // 同步预设列表到弹窗
+      if (__acBus.pushState) __acBus.pushState();
       alert(`已删除 "${name}"`);
     }
 
@@ -1119,7 +1155,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         const data = e.data;
         if (!data || !data.type) return;
         if (!_isTrusted(e)) {
-          console.warn("[点击器] 拒绝可疑 postMessage，origin:", e.origin, "source:", e.source);
+          console.warn("[点击器] 拒绝可疑 postMessage，type:", data.type, "origin:", e.origin, "source:", e.source === window ? "self" : (e.source === window.parent ? "parent" : (state.ui.popupWin && e.source === state.ui.popupWin ? "popupWin" : "OTHER")));
           return;
         }
         switch (data.type) {
@@ -1127,9 +1163,6 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
           case "broadcastRecordingState":   _onBroadcastRecordingState(data); break;
           case "recordFromIframe":          _onRecordFromIframe(data, e); break;
           case "recordingComplete":         _onRecordingComplete(data); break;
-          case "getConfig":                 _onGetConfig(e); break;
-          case "getStatus":                 _onGetStatus(e); break;
-          case "getPresetList":             _onGetPresetList(e); break;
           case "saveConfig":                _onSaveConfig(data); break;
           case "start":                     _onStart(); break;
           case "stop":                      _onStop(); break;
@@ -1139,6 +1172,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
           case "loadPreset":                _onLoadPreset(data); break;
           case "deletePreset":              _onDeletePreset(data); break;
           case "popupClosed":               state.ui.popupWin = null; break;
+          case "requestSync":               console.log('[点击器] 收到弹窗 requestSync；__acBus =', typeof __acBus, 'pushState =', typeof (__acBus && __acBus.pushState), 'global pushState =', typeof pushState); try { pushState(); } catch (e) { console.error('[点击器] pushState 抛出', e); } break;
         }
       });
       console.log("[M5] postMessage bridge 已安装");
@@ -1463,7 +1497,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     }
 
     // ---------- 取坐标（全屏遮罩） ----------
-    function startCapture(xInput) {
+    function startCapture(xInput, yInput) {
       if (state.rec.active) { alert("请先停止录制"); return; }
 
       const overlay = document.createElement("div");
@@ -1504,9 +1538,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
           innerPanel.style.border = "2px solid #0f0";
           setTimeout(() => { innerPanel.style.border = oldBorder; }, 400);
         }
-        if (state.ui.popupWin && !state.ui.popupWin.closed) {
-          state.ui.popupWin.postMessage({ type: "setConfig", data: Loop.getConfig() }, "*");
-        }
+        // 推一份完整快照（弹窗取坐标后需要看到 x/y/interval 同步）
+        if (__acBus.pushState) __acBus.pushState();
         console.log(`✅ 确认坐标 (${currentX},${currentY})`);
       }
       function cancelCapture() { if (!capturing) return; cleanup(); console.log("[取坐标] 已取消"); }
@@ -1606,7 +1639,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       startBtn.addEventListener("click", function () { saveUI(); Loop.start(); });
       stopBtn.addEventListener("click", () => Loop.stop());
       recordBtn.addEventListener("click", () => Recorder.toggle());
-      captureBtn.addEventListener("click", () => startCapture(xInput));
+      captureBtn.addEventListener("click", () => startCapture(xInput, yInput));
 
       // 预设
       presetSaveBtn.addEventListener("click", () => Storage.savePreset());
@@ -1620,9 +1653,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         Storage.setPresets(presets);
         if (Storage.getCurrentPresetName() === name) Storage.setCurrentPresetName("");
         Storage.refreshPresetList();
-        if (state.ui.popupWin && !state.ui.popupWin.closed) {
-          state.ui.popupWin.postMessage({ type: "presetList", presets: Storage.getPresets(), current: "" }, "*");
-        }
+        // 同步预设列表到弹窗
+        if (__acBus.pushState) __acBus.pushState();
         alert(`已删除 "${name}"`);
       });
       presetSelect.addEventListener("change", function () { presetNameInput.value = this.value; });
@@ -1634,6 +1666,8 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         saveUI,
         loadPresetList: () => Storage.refreshPresetList(),
         showResizeChoice,  // Storage.loadPreset 视口不匹配时调
+        // 保留第一区 pushState 引用（UI.mount 会覆盖 window.__acBus，必须带上）
+        pushState:        __acBus.pushState,
       };
 
       // 首次加载

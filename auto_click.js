@@ -60,6 +60,7 @@
     X:            "clickX",
     Y:            "clickY",
     INTERVAL:     "clickInterval",
+    RUNS:         "clickRuns",
   };
 
   // ---------- 常量：DOM id ----------
@@ -98,7 +99,7 @@
       popupWin:     null,      // 替代原 window._popupWin
     },
     iframeRecordHandler: null, // 录制时绑定的 iframe click 监听器引用
-    recordViewportSize:   null, // 录制时的视口尺寸（Storage 用于跨设备缩放）
+    recordViewportSize:   null, // 录制时的窗口尺寸（Storage 用于跨设备缩放）
   };
 
   // ---------- 事件总线 ----------
@@ -294,7 +295,7 @@
     function _makeCtx(presets) {
       const stack = []; // 栈帧：{ items, idx, loopLeft?, returnIdx? }
       const ctx = {
-        vars: {},               // 预留：变量作用域（MVP 不实装）
+        vars: {},               // 全局变量表：$name 读写，set/inc/dec/setr 指令维护
         presets: presets || [], // call 用
         cancelled: false,
         // 当前帧
@@ -315,21 +316,113 @@
     }
 
     // ---- REGISTRY ----
-    // handler: { parse?: (lineStr, lineNo)=>item, exec: (item, ctx, env)=>delay }
+    // handler: { exec: (item, ctx, env)=>delay }
     const REGISTRY = new Map();
     function _reg(name, handler) { REGISTRY.set(name, handler); }
 
+    // ---- 变量系统：$name 引用 + set/inc/dec ----
+    // _resolveVars(expr, vars) → 把 $x 替换成对应值，数字返回原值，字符串加引号
+    function _resolveVars(expr, vars) {
+      return expr.replace(/\$(\w+)/g, (m, name) => {
+        const val = vars[name];
+        if (val === undefined) { console.warn('[变量] $' + name + ' 未定义，视为 0'); return '0'; }
+        return isNaN(val) ? '"' + val + '"' : val;
+      });
+    }
+    // _evalRHS(expr, vars) → 求值右侧表达式，返回 string
+    function _evalRHS(expr, vars) {
+      if (!expr || !expr.trim()) return '';
+      const resolved = _resolveVars(expr, vars);
+      // 简单数值表达式（不含字符串字面量）直接 eval
+      try {
+        // 如果 resolved 里没有双引号（无字符串），用 Function 求值
+        if (!resolved.includes('"')) {
+          const f = new Function('return (' + resolved + ')');
+          const r = f();
+          return String(r);
+        }
+        // 含字符串：按 + 做拼接
+        const parts = [];
+        const segs = resolved.split(/"(.*?)"/); // 奇数段是字符串
+        for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          if (i % 2 === 1) { parts.push(seg); continue; } // 字符串段
+          // 代码段：可能是 $var 求出的数字或表达式
+          const code = seg.trim();
+          if (!code) continue;
+          const f = new Function('return (' + code + ')');
+          parts.push(String(f()));
+        }
+        return parts.join('');
+      } catch (e) {
+        // 求值失败 → 原文返回（含 $var 走 fallback 替换）
+        return resolved;
+      }
+    }
+    // _resolveArg(arg, vars) → 替换指令参数里的 $name
+    function _resolveArg(arg, vars) {
+      if (!arg || !arg.includes('$')) return arg;
+      return arg.replace(/\$(\w+)/g, (m, name) => {
+        const v = vars[name];
+        return v !== undefined ? v : m;
+      });
+    }
+
+    // ---- 内置：set ----
+    _reg('set', {
+      exec(item, ctx) {
+        // 格式: set varname expr
+        // expr 支持: 100、100,200、"hello"
+        const space = (item.arg || '').indexOf(' ');
+        if (space < 0) { console.warn('[指令] set 格式错误，用法: set varname expr'); return 0; }
+        const name = item.arg.slice(0, space).trim();
+        const expr = item.arg.slice(space + 1).trim();
+        if (!name.match(/^\w+$/)) { console.warn('[指令] set 变量名非法:', name); return 0; }
+        // 特殊：expr 是 "x,y" 形式（无空格） → 存为 "x,y" 字符串，不求值
+        // 例: set pos 500,300 → vars.pos = "500,300" → click $pos → click 500,300
+        if (expr && !expr.startsWith('"') && !expr.startsWith("'") && !expr.includes(' ') && expr.match(/^-?[\d.]+,?-?[\d.]+$/)) {
+          ctx.vars[name] = expr; // 坐标元组直接存字符串
+        } else {
+          ctx.vars[name] = _evalRHS(expr, ctx.vars);
+        }
+        return 0;
+      },
+    });
+
+    // ---- 内置：inc / dec ----
+    _reg('inc', {
+      exec(item, ctx) {
+        const parts = (item.arg || '').trim().split(/\s+/);
+        const name = parts[0];
+        const step = parseFloat(parts[1]) || 1;
+        const cur = parseFloat(ctx.vars[name]) || 0;
+        ctx.vars[name] = String(cur + step);
+        return 0;
+      },
+    });
+    _reg('dec', {
+      exec(item, ctx) {
+        const parts = (item.arg || '').trim().split(/\s+/);
+        const name = parts[0];
+        const step = parseFloat(parts[1]) || 1;
+        const cur = parseFloat(ctx.vars[name]) || 0;
+        ctx.vars[name] = String(cur - step);
+        return 0;
+      },
+    });
+
     // ---- 内置：wait ----
     _reg('wait', {
-      exec(item) { return Math.max(0, parseInt(item.arg) || 100); },
+      exec(item, ctx) { return Math.max(0, parseInt(_resolveArg(item.arg, ctx.vars)) || 100); },
     });
 
     // ---- 内置：click ----
     _reg('click', {
       exec(item, ctx, env) {
-        const c = item.arg.split(',').map(Number);
+        const resolved = _resolveArg(item.arg, ctx.vars);
+        const c = resolved.split(',').map(Number);
         if (c.length === 2 && !isNaN(c[0]) && !isNaN(c[1])) env.click(c[0], c[1]);
-        else console.warn('[指令] 无效坐标:', item.arg);
+        else console.warn('[指令] 无效坐标:', resolved);
         return 200;
       },
     });
@@ -338,7 +431,7 @@
     // 解析时识别块；执行时 push 新帧，loopLeft 控次数
     _reg('loop', {
       exec(item, ctx) {
-        const n = parseInt(item.arg);
+        const n = parseInt(_resolveArg(item.arg, ctx.vars));
         if (isNaN(n) || n < 1) { console.warn('[指令] loop 参数非法:', item.arg); return 0; }
         const caller = ctx.frame;
         // returnIdx = caller.idx + 1：loop 本条之后的那条
@@ -354,60 +447,114 @@
     // ---- 内置：call presetName ----
     _reg('call', {
       exec(item, ctx) {
-        const name = (item.arg || '').trim();
-        const p = ctx.presets.find(x => x.name === name);
-        if (!p) { console.warn('[指令] call 找不到预设:', name); return 0; }
-        // 递归解析目标预设 → 压栈
-        const items = parseSequence(p.sequence || '');
+        // arg 形如 "name arg1 arg2" —— 第一段是 name，后续是参数
+        const tokens = (item.arg || '').trim().split(/\s+/);
+        const name = tokens[0] || '';
+        const args = tokens.slice(1);
         const caller = ctx.frame;
-        // returnIdx = caller.idx + 1：call 本条之后的那条
+
+        // 1) 用户自定义函数（func name(p1,p2)）
+        if (ctx.funcs && ctx.funcs[name]) {
+          const fn = ctx.funcs[name];
+          if (args.length !== fn.params.length) {
+            console.warn('[指令] call ' + name + ' 参数不匹配，期望 ' + fn.params.length + ' 实参 ' + args.length);
+            return 0;
+          }
+          // 参数插值：$param 整体替换（\b 在 $name 之间不work，要匹配 $name）
+          let bodyStr = fn.bodyStr;
+          fn.params.forEach((p, i) => {
+            const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const re = new RegExp('\\$' + esc + '\\b', 'g');
+            bodyStr = bodyStr.replace(re, args[i]);
+          });
+          const items = parseSequence(bodyStr).actions;
+          // 压栈：把函数参数也存入 vars（call 执行期间遮蔽全局同名变量）
+          const _savedParams = {};
+          fn.params.forEach((p, i) => {
+            if (ctx.vars[p] !== undefined) _savedParams[p] = ctx.vars[p];
+            ctx.vars[p] = args[i];
+          });
+          ctx._push(items, { returnIdx: caller.idx + 1, _savedParams });
+          return 0;
+        }
+
+        // 2) 预设兑底（不支持参数）
+        const p = ctx.presets.find(x => x.name === name);
+        if (!p) { console.warn('[指令] call 找不到函数/预设:', name); return 0; }
+        const items = parseSequence(p.sequence || '').actions;
         ctx._push(items, { returnIdx: caller.idx + 1 });
         return 0;
       },
     });
 
     // ---- 解析（两阶段）----
-    // 输出：嵌套结构 [item, ...]，item 可含 block: [items]
+    // 输出：{ actions: [item], funcs: { name: {params:[], body:str, block:[items]} } }
     function parseSequence(seqStr) {
       const lines = seqStr.split('\n');
-      const root = _parseBlock(lines, 0, lines.length);
-      return root;
+      const all = _parseBlock(lines, 0, lines.length, true); // 顶层允许 func 定义
+      return { actions: all.actions, funcs: all.funcs };
     }
-    function _parseBlock(lines, from, to) {
+    function _parseBlock(lines, from, to, allowFunc) {
       const out = [];
+      const funcs = {};
       let i = from;
       while (i < to) {
         const raw = (lines[i] || '').trim();
         if (!raw || raw.startsWith('#') || raw.startsWith('//')) { i++; continue; } // 注释
         const parts = raw.split(/\s+/);
-        const cmd = parts[0].toLowerCase();
-        const arg = parts.slice(1).join(' ');
+        const head = parts[0].toLowerCase();
+        const tail = parts.slice(1).join(' ');
 
-        if (cmd === 'loop') {
+        if (head === 'loop') {
           // 找配对 end
           let depth = 1, j = i + 1;
           while (j < to && depth > 0) {
             const c = (lines[j] || '').trim().split(/\s+/)[0];
             if (c === 'loop') depth++;
-            else if (c === 'end') depth--;
+            else if (c === 'end' || c === 'func') depth--;
             if (depth === 0) break;
             j++;
           }
           if (depth !== 0) { console.warn('[指令] loop 缺 end，行', i + 1); i++; continue; }
-          out.push({ cmd: 'loop', arg, block: _parseBlock(lines, i + 1, j) });
+          out.push({ cmd: 'loop', arg: tail, block: _parseBlock(lines, i + 1, j, false).actions });
           i = j + 1;
-        } else if (cmd === 'end') {
+        } else if (head === 'func') {
+          // func name(p1,p2,...) ... end
+          // head 形如 "func" "name(a,b)"  → 从 tail 拆出 name 和括号参数
+          const m = /^(\S+?)\s*\(([^)]*)\)\s*$/.exec(tail);
+          if (!m) { console.warn('[指令] func 签名非法，行', i + 1, '：', tail); i++; continue; }
+          const fname = m[1];
+          const params = m[2].split(',').map(s => s.trim()).filter(Boolean);
+          // 找配对 end
+          let depth = 1, j = i + 1;
+          while (j < to && depth > 0) {
+            const c = (lines[j] || '').trim().split(/\s+/)[0];
+            if (c === 'func' || c === 'loop') depth++;
+            else if (c === 'end') depth--;
+            if (depth === 0) break;
+            j++;
+          }
+          if (depth !== 0) { console.warn('[指令] func 缺 end，行', i + 1); i++; continue; }
+          const bodyStr = lines.slice(i + 1, j).join('\n');
+          // body 解析（内部 func 暂不允许嵌套定义）
+          const bodyParsed = _parseBlock(lines, i + 1, j, false);
+          if (!allowFunc) console.warn('[指令] func 内部嵌套 func 暂不支持，行', i + 1);
+          if (funcs[fname]) console.warn('[指令] func 重定义：', fname);
+          funcs[fname] = { params, bodyStr, block: bodyParsed.actions };
+          i = j + 1;
+        } else if (head === 'end') {
           console.warn('[指令] 多余 end，行', i + 1); i++;
         } else {
-          out.push({ cmd, arg }); i++;
+          out.push({ cmd: head, arg: tail }); i++;
         }
       }
-      return out;
+      return { actions: out, funcs };
     }
 
     // ---- 执行器：栈帧驱动 ----
     function executeSequence(seqStr, loop = false) {
-      const actions = parseSequence(seqStr);
+      const parsed = parseSequence(seqStr);
+      const actions = parsed.actions;
       if (!actions.length) return null;
       if (state.run.stopper) state.run.stopper();
 
@@ -416,9 +563,15 @@
         ? window.__acBus.getPresets() : [];
 
       const ctx = _makeCtx(presets);
-      // 顶层 frame：若 loop=true 则包成"无限 loop"
-      if (loop) ctx._push(actions, { loopLeft: Infinity, returnIdx: 0 });
-      else ctx._push(actions, {});
+      ctx.funcs = parsed.funcs || {}; // 注入用户自定义函数
+      // 顶层 frame：loop=true=无限，loop>0=有限次，false/0=单次
+      if (loop === true) {
+        ctx._push(actions, { loopLeft: Infinity, returnIdx: 0 });
+      } else if (typeof loop === 'number' && loop > 0) {
+        ctx._push(actions, { loopLeft: loop, returnIdx: 0 });
+      } else {
+        ctx._push(actions, {});
+      }
 
       state.run.active = true;
 
@@ -434,20 +587,28 @@
           if (typeof f.loopLeft === 'number' && f.loopLeft !== Infinity) {
             f.loopLeft--;
             if (f.loopLeft > 0) { f.idx = 0; state.run.timerId = setTimeout(step, 0); return; }
-            // 结束：弹栈，调回 caller 的 returnIdx
-            const ret = f.returnIdx; ctx._pop();
+            // 结束：弹栈，调回 caller 的 returnIdx + 恢复函数参数
+            const ret = f.returnIdx;
+            if (f._savedParams) Object.keys(f._savedParams).forEach(k => { ctx.vars[k] = f._savedParams[k]; });
+            ctx._pop();
             if (ctx.frame) ctx.frame.idx = ret;
             state.run.timerId = setTimeout(step, 0); return;
           }
-          // 普通 call 子帧：弹栈回 caller
+          // 普通 call 子帧：弹栈回 caller + 恢复函数参数
           if (f.returnIdx !== undefined) {
-            const ret = f.returnIdx; ctx._pop();
+            const ret = f.returnIdx;
+            if (f._savedParams) Object.keys(f._savedParams).forEach(k => { ctx.vars[k] = f._savedParams[k]; });
+            ctx._pop();
             if (ctx.frame) ctx.frame.idx = ret;
             state.run.timerId = setTimeout(step, 0); return;
           }
           _finish(); return;
         }
         const act = f.items[f.idx];
+        // 统一 $var 替换（所有指令的 arg 均支持）
+        if (act.arg && act.arg.includes('$')) {
+          act.arg = _resolveArg(act.arg, ctx.vars);
+        }
         const h = REGISTRY.get(act.cmd);
         let delay = 200;
         try {
@@ -535,7 +696,7 @@
 
     // ---------- iframe 内 click 处理器 ----------
     // 同源/部分跨域浏览器允许读 frameElement.getBoundingClientRect() 算绝对坐标；
-    // 极端跨域时降级：上报 iframe 视口坐标 + isRelative=true，顶层在 handleRecordFromIframe 反查修正
+    // 极端跨域时降级：上报 iframe 窗口坐标 + isRelative=true，顶层在 handleRecordFromIframe 反查修正
     function _iframeClickHandler(e) {
       if (!state.rec.active) return;
       if (e.target.closest && e.target.closest("#" + Ids.PANEL)) return;
@@ -729,9 +890,9 @@
   })();
 
   // ============================================================
-  // ----- Storage：GM 存储 / 预设 / 视口缩放 -----
+  // ----- Storage：GM 存储 / 预设 / 窗口缩放 -----
   // ============================================================
-  // 依赖：Keys 常量、state.recordViewportSize（录制时记录当前视口）
+  // 依赖：Keys 常量、state.recordViewportSize（录制时记录当前窗口大小）
   const Storage = (() => {
     // ---------- 预设读写（按 host:port 隔离，写入新 key，读时双路回退到裸 key 兼容老预设） ----------
     const getPresets = () => {
@@ -748,7 +909,7 @@
     };
     const setCurrentPresetName = (n) => GM_setValue(hk(Keys.CURRENT_PST), n);
 
-    // ---------- 视口坐标缩放（兼容老预设：按比例缩放当前窗口下的坐标） ----------
+    // ---------- 窗口坐标缩放（兼容老预设：按比例缩放当前窗口下的坐标） ----------
     function scaleSequenceInText(seqStr, fromW, fromH) {
       const curW = window.innerWidth, curH = window.innerHeight;
       if (!fromW || !fromH || !curW || !curH) return seqStr;
@@ -763,7 +924,7 @@
         .join("\n");
     }
 
-    // ---------- 录制时记录视口（供重放时校验窗口大小） ----------
+    // ---------- 录制时记录窗口大小（供重放时校验） ----------
     function recordViewport() {
       state.recordViewportSize = { w: window.innerWidth, h: window.innerHeight };
     }
@@ -795,8 +956,8 @@
       if (__acBus.pushState) __acBus.pushState();
     }
 
-    // ---------- 加载预设（含视口缩放提示） ----------
-    // ---------- 加载预设（async：视口不匹配时等用户从弹层选处理方式） ----------
+    // ---------- 加载预设（含窗口缩放提示） ----------
+    // ---------- 加载预设（async：窗口大小不匹配时等用户从弹层选处理方式） ----------
     async function loadPreset() {
       if (!isTop) return;
       const sel = document.getElementById("ac-preset-select");
@@ -843,7 +1004,7 @@
               return;
             }
           } else {
-            // choice === "loadAsIs"：原坐标直接加载，不做视口处理
+            // choice === "loadAsIs"：原坐标直接加载，不做额外处理
             console.log(`[预设] 原样加载 ${curW}x${curH}（预设 ${vp.w}x${vp.h}）`);
           }
         }
@@ -866,7 +1027,7 @@
       const sel = document.getElementById("ac-preset-select");
       if (!sel) return;
       const curVp = state.recordViewportSize || (typeof recordViewport === 'function' ? null : null);
-      // 当前视口：录过用录制的，没录用当前 window
+      // 当前窗口：录过用录制的，没录用当前 window
       const nowW = window.innerWidth, nowH = window.innerHeight;
       const cw = curVp ? curVp.w : nowW, ch = curVp ? curVp.h : nowH;
       sel.innerHTML = '<option value="">-- 选择预设 --</option>';
@@ -886,9 +1047,9 @@
       const cur = getCurrentPresetName();
       if (cur && getPresets().some((p) => p.name === cur)) sel.value = cur;
       else sel.value = "";
-      // 同步更新"当前视口"提示
+      // 同步更新"当前窗口大小"提示
       const hint = document.getElementById("ac-preset-hint");
-      if (hint) hint.textContent = "当前视口: " + cw + "x" + ch + (curVp ? "" : " (未录制，以实时尺寸为准)");
+      if (hint) hint.textContent = "当前窗口大小: " + cw + "x" + ch + (curVp ? "" : " (未录制，以实时尺寸为准)");
     }
 
     // ---------- 导出预设 ----------
@@ -984,23 +1145,36 @@
         sequence:   GM_getValue(sk(Keys.SEQ_STR), "click 500,300\nwait 500\nclick 600,400"),
         useSequence:GM_getValue(sk(Keys.USE_SEQ), false),
         enabled:    GM_getValue(sk(Keys.ENABLED), false),
+        runs:      GM_getValue(sk(Keys.RUNS), 0),
       };
     }
 
     // ---------- 启动循环 ----------
-    function start() {
+    // runs: 0/空=无限，>0=有限次数
+    function start(runs) {
       stop();
       const cfg = getConfig();
+      const finite = runs > 0 ? runs : 0; // 0=无限
       if (cfg.useSequence) {
-        state.run.stopper = Clicker.executeSequence(cfg.sequence, true);
+        state.run.stopper = Clicker.executeSequence(cfg.sequence, finite || true);
       } else {
-        Clicker.clickAtTopCoords(cfg.x, cfg.y);
-        state.run.timerId = setInterval(() => {
+        // 有限次数：计数器方式；无限：setInterval
+        if (finite > 0) {
+          let left = finite;
           Clicker.clickAtTopCoords(cfg.x, cfg.y);
-        }, cfg.interval);
-        state.run.stopper = () => {
-          if (state.run.timerId) { clearInterval(state.run.timerId); state.run.timerId = null; }
-        };
+          state.run.timerId = setInterval(() => {
+            left--;
+            if (left <= 0 || state.run.cancelled) { clearInterval(state.run.timerId); state.run.timerId = null; state.run.active = false; return; }
+            Clicker.clickAtTopCoords(cfg.x, cfg.y);
+          }, cfg.interval);
+          state.run.stopper = () => { if (state.run.timerId) { clearInterval(state.run.timerId); state.run.timerId = null; state.run.active = false; } };
+        } else {
+          Clicker.clickAtTopCoords(cfg.x, cfg.y);
+          state.run.timerId = setInterval(() => {
+            Clicker.clickAtTopCoords(cfg.x, cfg.y);
+          }, cfg.interval);
+          state.run.stopper = () => { if (state.run.timerId) { clearInterval(state.run.timerId); state.run.timerId = null; } };
+        }
       }
       state.run.active = true;
       GM_setValue(sk(Keys.ENABLED), true);
@@ -1052,12 +1226,12 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
 </div>
 <div id="body">
 <div><label>X: <input id="x" type="number" style="width:60px;"></label> <label>Y: <input id="y" type="number" style="width:60px;"></label></div>
-<div><label>间隔(ms): <input id="interval" type="number" style="width:70px;" value="1000"></label></div>
+<div><label>间隔(ms): <input id="interval" type="number" style="width:70px;" value="1000"></label> <label>执行(次): <input id="runs" type="number" style="width:70px;" placeholder="空=无限" value=""></label></div>
 <div><label><input type="checkbox" id="useSeq"> 序列模式</label></div>
 <div id="seqRow" style="display:none;"><textarea id="sequence" rows="4" style="width:100%;"></textarea></div>
 <div><input id="presetName" placeholder="预设名"> <button id="savePreset" style="background:#4caf50;color:#fff;">保存</button></div>
 <div><select id="presetSelect"></select> <button id="loadPreset" style="background:#2196f3;color:#fff;">加载</button> <button id="delPreset" style="background:#f44336;color:#fff;">删除</button> <button id="exportPreset" style="background:#9c27b0;color:#fff;">📤导出</button> <button id="importPreset" style="background:#ff9800;color:#fff;">📥导入</button><input type="file" id="importFile" accept="application/json,.json" style="display:none;"></div>
-<div style="font-size:10px;color:#666;" id="popupPresetHint">视口: -</div>
+<div style="font-size:10px;color:#666;" id="popupPresetHint">窗口大小: -</div>
 <div><button id="startBtn" style="background:#00c853;color:#fff;">▶ 启动</button> <button id="stopBtn" style="background:#d50000;color:#fff;">⏹ 停止</button> <button id="recordBtn" style="background:#d50000;color:#fff;">⏺ 录制</button> <button id="captureBtn" style="background:#2962ff;color:#fff;">🎯 取坐标</button></div>
 <div><button id="closeBtn" style="background:#555;color:#fff;">× 关闭</button></div>
 </div>
@@ -1068,7 +1242,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     const status = $('status'), recordBtn = $('recordBtn');
     const startBtn = $('startBtn'), stopBtn = $('stopBtn'), captureBtn = $('captureBtn');
     const closeBtn = $('closeBtn'), useSeqCb = $('useSeq'), seqRow = $('seqRow');
-    const xInp = $('x'), yInp = $('y'), intervalInp = $('interval'), seqText = $('sequence');
+    const xInp = $('x'), yInp = $('y'), intervalInp = $('interval'), seqText = $('sequence'), runsInp = $('runs');
     const presetName = $('presetName'), savePresetBtn = $('savePreset');
     const presetSelect = $('presetSelect'), loadPresetBtn = $('loadPreset'), delPresetBtn = $('delPreset');
 
@@ -1091,6 +1265,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         if (typeof s.x === 'number') xInp.value = s.x;
         if (typeof s.y === 'number') yInp.value = s.y;
         if (typeof s.interval === 'number') intervalInp.value = s.interval;
+        if (typeof s.runs === 'number' && s.runs > 0) runsInp.value = s.runs; else if (s.runs === 0) runsInp.value = '';
         // 3. 序列内容 + 序列模式勾选
         if (typeof s.sequence === 'string') seqText.value = s.sequence;
         if (typeof s.useSequence === 'boolean') {
@@ -1117,9 +1292,9 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         } else if (s.currentPreset) {
             presetSelect.value = s.currentPreset;
         }
-        // 视口提示
+        // 窗口大小提示
         const hint = document.getElementById('popupPresetHint');
-        if (hint && cw) hint.textContent = '顶层视口: ' + cw + 'x' + ch;
+        if (hint && cw) hint.textContent = '顶层窗口大小: ' + cw + 'x' + ch;
     }
 
     window.addEventListener('message', function(e) {
@@ -1137,13 +1312,13 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     useSeqCb.addEventListener('change', function() { toggleSeq(this.checked); sendMsg('saveConfig', getUIValues()); });
 
     function getUIValues() {
-        return { x: parseInt(xInp.value)||0, y: parseInt(yInp.value)||0, interval: parseInt(intervalInp.value)||1000, useSequence: useSeqCb.checked, sequence: seqText.value };
+        return { x: parseInt(xInp.value)||0, y: parseInt(yInp.value)||0, interval: parseInt(intervalInp.value)||1000, useSequence: useSeqCb.checked, sequence: seqText.value, runs: parseInt(runsInp.value)||0 };
     }
 
     [xInp, yInp, intervalInp].forEach(el => el.addEventListener('change', () => sendMsg('saveConfig', getUIValues())));
     // textarea 单独用 input 事件（change 在 textarea 只在失焦时触发，体感严重不同步）
     seqText.addEventListener('input', () => sendMsg('saveConfig', getUIValues()));
-    startBtn.addEventListener('click', () => sendMsg('start'));
+    startBtn.addEventListener('click', () => sendMsg('start', { runs: parseInt(runsInp.value)||0 }));
     stopBtn.addEventListener('click', () => sendMsg('stop'));
     recordBtn.addEventListener('click', () => sendMsg('toggleRecording'));
     captureBtn.addEventListener('click', () => sendMsg('captureCoordinate'));
@@ -1365,6 +1540,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       GM_setValue(sk(Keys.INTERVAL), d.interval);
       GM_setValue(sk(Keys.USE_SEQ), d.useSequence);
       GM_setValue(sk(Keys.SEQ_STR), d.sequence);
+      GM_setValue(sk(Keys.RUNS), d.runs || 0);
       // 同步主面板 DOM（弹窗改完主面板要可见）
       const xEl = document.getElementById("ac-x");
       if (xEl && typeof d.x === "number") xEl.value = d.x;
@@ -1383,7 +1559,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
     }
 
     // ---------- 顶层：start/stop/toggleRecording/captureCoordinate 转发 ----------
-    function _onStart()    { if (isTop) Loop.start(); }
+    function _onStart(data) { if (isTop) Loop.start(data?.runs || 0); }
     function _onStop()     { if (isTop) Loop.stop(); }
     function _onToggleRec(){ if (isTop) Recorder.toggle(); }
     function _onCapture()  { if (isTop) { const btn = document.getElementById("ac-capture"); if (btn) btn.click(); } }
@@ -1473,7 +1649,10 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
                 <div style="margin-bottom:6px;">
                     <label>X: <input id="ac-x" type="number" style="width:60px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;"></label>
                     <label>Y: <input id="ac-y" type="number" style="width:60px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;"></label>
+                </div>
+                <div style="margin-bottom:6px;">
                     <label style="margin-left:8px;">间隔(ms): <input id="ac-interval" type="number" style="width:70px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;" value="1000"></label>
+                    <label style="margin-left:8px;">执行(次): <input id="ac-runs" type="number" style="width:70px;background:#222;color:#fff;border:1px solid #444;padding:2px 4px;" placeholder="空=无限" value=""></label>
                 </div>
                 <div style="margin-bottom:4px;border-top:1px dashed #333;padding-top:6px;">
                     <label style="color:#00bcd4;"><input type="checkbox" id="ac-use-seq"> 序列模式</label>
@@ -1481,6 +1660,36 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
                 <div id="ac-seq-row" style="display:none;margin-bottom:4px;">
                     <textarea id="ac-sequence" rows="4" style="width:100%;background:#111;color:#0f0;border:1px solid #444;border-radius:3px;padding:4px;font-size:12px;resize:vertical;font-family:monospace;"></textarea>
                     <div style="font-size:11px;color:#666;">每行: click x,y 或 wait ms</div>
+                    <div style="margin-top:6px;">
+                        <button id="ac-cmd-help-toggle" style="background:#37474f;color:#90caf9;border:1px solid #546e7a;padding:2px 8px;border-radius:3px;cursor:pointer;font-size:11px;">📖 指令语法</button>
+                        <div id="ac-cmd-help" style="display:none;margin-top:6px;background:#1a1a2e;border:1px solid #546e7a;border-radius:4px;padding:10px;font-size:11px;color:#cfd8dc;line-height:1.7;max-height:320px;overflow-y:auto;">
+                            <div style="color:#80cbc4;font-weight:bold;margin-bottom:6px;">━━━ 基础指令 ━━━</div>
+                            <div><span style="color:#ffcc02;">click x,y</span> — 点击坐标，如 <span style="color:#a5d6a7;">click 500,300</span></div>
+                            <div><span style="color:#ffcc02;">wait ms</span> — 等待毫秒，如 <span style="color:#a5d6a7;">wait 1000</span></div>
+                            <div style="margin-top:8px;color:#80cbc4;font-weight:bold;">━━━ 流程控制 ━━━</div>
+                            <div><span style="color:#ffcc02;">loop n</span> — 循环 n 次，<span style="color:#ffcc02;">end</span> 结束块</div>
+                            <div style="padding-left:10px;color:#b0bec5;">例: <span style="color:#a5d6a7;">loop 3 / click 100,200 / wait 500 / end</span></div>
+                            <div><span style="color:#ffcc02;">func name(a,b)</span> — 定义函数，<span style="color:#ffcc02;">end</span> 结束</div>
+                            <div style="padding-left:10px;color:#b0bec5;">例: <span style="color:#a5d6a7;">func f1(a,ms) / loop 3 / click $a / wait $ms / end / end</span></div>
+                            <div><span style="color:#ffcc02;">call name args</span> — 调用函数（优先）或预设</div>
+                            <div style="padding-left:10px;color:#b0bec5;">例: <span style="color:#a5d6a7;">call f1 500,600 300</span></div>
+                            <div style="margin-top:8px;color:#80cbc4;font-weight:bold;">━━━ 变量 ━━━</div>
+                            <div><span style="color:#ffcc02;">set x expr</span> — 赋值，如 <span style="color:#a5d6a7;">set x 100</span>、<span style="color:#a5d6a7;">set y $x+50</span></div>
+                            <div><span style="color:#ffcc02;">inc x [n]</span> — 变量自增（默认+1），如 <span style="color:#a5d6a7;">inc cnt</span></div>
+                            <div><span style="color:#ffcc02;">dec x [n]</span> — 变量自减（默认-1），如 <span style="color:#a5d6a7;">dec cnt 2</span></div>
+                            <div><span style="color:#ffcc02;">$varname</span> — 运行时读变量，任意指令 arg 中可用</div>
+                            <div style="padding-left:10px;color:#b0bec5;">例: <span style="color:#a5d6a7;">set n 3 / loop $n / click 100,200 / inc n / end</span></div>
+                            <div style="margin-top:8px;color:#80cbc4;font-weight:bold;">━━━ 示例 ━━━</div>
+                            <div style="background:#0d1b2a;border-radius:3px;padding:6px 8px;color:#a5d6a7;font-family:monospace;white-space:pre;line-height:1.6;">set x 100
+loop 3
+  click $x,200
+  wait 500
+  inc x
+end
+call f1 300,400 200</div>
+                            <div style="margin-top:4px;font-size:10px;color:#78909c;">* # 或 // 开头为注释行</div>
+                        </div>
+                    </div>
                 </div>
                 <div style="margin-top:6px;border-top:1px dashed #333;padding-top:6px;">
                     <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">
@@ -1493,11 +1702,13 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
                         </select>
                         <button id="ac-preset-load" style="background:#2196f3;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📂 加载</button>
                         <button id="ac-preset-delete" style="background:#f44336;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">🗑 删除</button>
+                    </div>
+                    <div style="margin-top:2px;font-size:10px;color:#888;" id="ac-preset-hint">当前窗口大小: -</div>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap;">
                         <button id="ac-preset-export" style="background:#9c27b0;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📤 导出</button>
                         <button id="ac-preset-import" style="background:#ff9800;color:#fff;border:none;padding:2px 10px;border-radius:3px;cursor:pointer;">📥 导入</button>
                         <input type="file" id="ac-preset-file" accept="application/json,.json" style="display:none;">
                     </div>
-                    <div style="margin-top:2px;font-size:10px;color:#888;" id="ac-preset-hint">当前视口: -</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;border-top:1px solid #333;padding-top:8px;">
                     <button id="ac-start" style="background:#00c853;color:#fff;border:none;padding:4px 14px;border-radius:4px;cursor:pointer;font-weight:bold;">▶ 启动</button>
@@ -1877,6 +2088,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
       const xInput = document.getElementById("ac-x");
       const yInput = document.getElementById("ac-y");
       const intervalInput = document.getElementById("ac-interval");
+      const runsInput = document.getElementById("ac-runs");
       const useSeqCb = document.getElementById("ac-use-seq");
       const seqTextarea = document.getElementById("ac-sequence");
       const startBtn = document.getElementById("ac-start");
@@ -1912,10 +2124,20 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         if (el.tagName === "INPUT") el.addEventListener("input", saveUI);
       });
 
-      startBtn.addEventListener("click", function () { saveUI(); Loop.start(); });
+      startBtn.addEventListener("click", function () { saveUI(); const runs = parseInt(runsInput.value)||0; Loop.start(runs); });
       stopBtn.addEventListener("click", () => Loop.stop());
       recordBtn.addEventListener("click", () => Recorder.toggle());
       captureBtn.addEventListener("click", () => startCapture(xInput, yInput));
+      // 指令语法帮助面板折叠
+      const helpToggle = document.getElementById("ac-cmd-help-toggle");
+      const helpPanel = document.getElementById("ac-cmd-help");
+      if (helpToggle && helpPanel) {
+        helpToggle.addEventListener("click", () => {
+          const show = helpPanel.style.display === "none";
+          helpPanel.style.display = show ? "block" : "none";
+          helpToggle.textContent = show ? "📕 收起" : "📖 指令语法";
+        });
+      }
 
       // 预设
       presetSaveBtn.addEventListener("click", () => Storage.savePreset());
@@ -1968,7 +2190,7 @@ button{border:none;border-radius:4px;padding:4px 12px;cursor:pointer;font-weight
         toggleSeqUI,
         saveUI,
         loadPresetList: () => Storage.refreshPresetList(),
-        showResizeChoice,  // Storage.loadPreset 视口不匹配时调
+        showResizeChoice,  // Storage.loadPreset 窗口大小不匹配时调
         // 保留第一区 pushState 引用（UI.mount 会覆盖 window.__acBus，必须带上）
         pushState:        __acBus.pushState,
         getPresets:       () => Storage.getPresets(), // Clicker.call 指令用：返回 [{name, sequence, viewport, ...}]
